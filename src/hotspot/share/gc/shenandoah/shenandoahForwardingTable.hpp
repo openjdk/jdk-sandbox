@@ -169,10 +169,13 @@ public:
   void unlock_one_region() {
 
   }
-  
+
 };
 
+#ifdef KELVIN_DEPRECATE
+// Seems we're no longer using this.
 extern ShenandoahEarlyRecycleSubsetCoordinator _early_recycle_locks[];
+#endif
 
 /*
       bool _abandoned;                   // Set abandon if unable to build fwt due to constraint violations

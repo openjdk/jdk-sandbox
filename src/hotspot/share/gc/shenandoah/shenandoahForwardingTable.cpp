@@ -34,8 +34,10 @@
 
 #include <math.h>
 
+#ifdef KELVIN_DEPRECATE
+// Seems we're no longer using this.
 ShenandoahEarlyRecycleSubsetCoordinator _early_recycle_locks[NUM_EARLY_RECYCLE_SUBSETS];
-
+#endif
 
 HeapWord* CompactFwdTableEntry::_heap_base = nullptr;
 

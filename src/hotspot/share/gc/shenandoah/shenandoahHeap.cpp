@@ -3530,11 +3530,14 @@ void ShenandoahEvacuationTask::yield_or_sleep(uint32_t &yields) {
   }
 }
 
-void ShenandoahEvacuationTask::evacuate_region(ShenandoahHeapRegion* r, ShenandoahConcurrentEvacuateRegionObjectClosure& cl) {
+uint32_t ShenandoahEvacuationTask::evacuate_region(ShenandoahHeapRegion* r, ShenandoahConcurrentEvacuateRegionObjectClosure& cl) {
   assert(r->has_live(), "Region %zu should have been reclaimed early", r->index());
   assert(!_cset->is_reusable(r), "must not already be recycled");
   log_develop_debug(gc)("GC Thread " PTR_FORMAT " evacuating region: %lu", p2i(Thread::current()), r->index());
+  cl.set_region(r);
   _heap->marked_object_iterate(r, &cl);
+  cl.finish_region(r);
+  return cl.num_forwardings();
 }
 
 void ShenandoahEvacuationTask::do_work(unsigned int worker_id) {
@@ -3549,16 +3552,209 @@ static void log_region(const ShenandoahHeapRegion* r, LogStream* ls) {
                r->is_cset()? "cset": "not-cset");
 }
 
+void ShenandoahEvacuationTask::do_preprocessing(uint worker_id, size_t cset_region_count, size_t entry_size_words) {
+  size_t total_shortfall = shortfall();
+  size_t my_shortfall = total_shortfall / _num_workers;
+  if (worker_id == 0) {
+    my_shortfall = total_shortfall - (_num_workers - 1) * my_shortfall;
+  }
+  size_t backfill = 0;
+  size_t my_preprocessed_regions = 0;
+
+  // TODO: if total_shortfall equals 0, there's no need for this loop.  Each worker can redundantly write
+  //  _early_recycle_preprocessed_regions.store_relaxed(cset_region_count) and be done.
+
+  size_t region_size_words = ShenandoahHeapRegion::region_size_words();
+  size_t fwt_regions = 0;
+
+  for (size_t i = worker_id; i < cset_region_count; i += _num_workers) {
+    // Yield but do not cancel. Once started, preprocessing must finish.
+    if (_concurrent && SuspendibleThreadSet::should_yield()) {
+      SuspendibleThreadSet::yield();
+    }
+    my_preprocessed_regions++;
+    ShenandoahHeapRegion* r = _cset->cset_region(i);
+    size_t num_entries;
+    if (backfill < my_shortfall) {
+      // For now, calculate num_forwardings only for regions that we plan to early recycle with forwarding table.
+      // As the non-fwt regions are evacuated, we will update their expected forwardings. The order of regions within
+      // the early recycle regions array is approximately the order of increasing mark-word density.
+      HeapWord* tams = _ctx->top_at_mark_start(r);
+      size_t num_forwardings = _ctx->count_mark_bit_conflicts<1>(r->bottom(), tams);
+      // Objects allocated during concurrent mark are not yet recognized as "marked", so count them separately.
+      HeapWord* top = r->top();
+      for (HeapWord* p = tams; p < top; ) {
+        oop obj = cast_to_oop(p);
+        num_forwardings++;
+        p += ShenandoahForwarding::size(obj);
+      }
+      size_t num_entries = r->calculate_entries_in_forward_table(num_forwardings);
+      if (num_entries > 0) {
+        size_t early_available_words = region_size_words - entry_size_words * num_entries;
+        backfill += early_available_words;
+#ifdef KELVIN_DEBUG
+        log_info(gc)("Worker %u recycled FWT region %zu: live: %zu, %zu entries (of size %zu), available: %zu, backfill: %zu",
+                     worker_id, r->index(), r->get_live_data_words(), num_entries, entry_size_words, early_available_words,
+                     backfill);
+#endif
+        r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Planned_FWT);
+        // KELVIN TODO: we don't really need forwardings except for assertion enforcement.  (build-only)
+        // We should remove from ShenandoahHeapRegion EarlyRecycleInfo.
+        r->set_expected_forwardings(num_forwardings);
+        r->set_fwt_entries(num_entries);
+        fwt_regions++;
+#ifdef KELVIN_DEBUG
+        log_info(gc)("Worker %u sets region %zu to Planned_FWT with %zu forwardings, %zu entries",
+                     worker_id, r->index(), num_forwardings, num_entries);
+#endif
+        continue;
+      }
+    }
+    // This region will not be early recycled with forward table.
+    r->set_fwt_entries(0);
+  }
+#ifdef KELVIN_TRACE
+  log_info(gc)("Worker %u is done preprocessing my regions: %zu, fwt regions: %zu",
+               worker_id, my_preprocessed_regions, fwt_regions);
+  log_info(gc)("  my shortfall: %zu, backfill: %zu", my_shortfall, backfill);
+#endif
+
+  // Once my preprocessing is finished, other threads may consult the fields we've initialized above.
+  OrderAccess::storeload();
+  
+  // Signal to all other workers that my early-release preprocessing is done.
+  size_t other_preprocessed_regions;
+  do {
+    other_preprocessed_regions = _early_recycle_preprocessed_regions.load_relaxed();
+  } while (!_early_recycle_preprocessed_regions.compare_set(other_preprocessed_regions,
+                                                            other_preprocessed_regions + my_preprocessed_regions,
+                                                            memory_order_relaxed));
+}
+
+
+// Return false if GC has been cancelled but only after all evacuated regions have been finished.  
+// We may cancel after regions have been finished but before they have been published. If that happens,
+// the finished regions that were not yet published can be published when GC resumes under degenerated mode.
+bool ShenandoahEvacuationTask::finish_evacuated_regions(uint worker_id, ShenandoahHeapRegion* current_region,
+                                                        size_t entry_size_bytes,
+                                                        bool cset_is_finished, uint32_t cset_index,
+                                                        size_t num_forwardings, size_t cset_region_count, size_t queued_regions,
+                                                        uint32_t await_queue_cset_indices[], uint32_t await_queue_forwardings[]) {
+  size_t region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
+  ShenandoahFreeSet* free_set = ShenandoahHeap::heap()->free_set();
+  size_t fwt_regions_recycled = 0;
+  size_t fwt_bytes_recycled = 0;
+  uint32_t first_newly_unpublished = cset_region_count;
+  uint32_t last_newly_unpublished = 0;
+  if (!cset_is_finished || (queued_regions > 0)) {
+    if (cset_is_finished) {
+      cset_index = await_queue_cset_indices[--queued_regions];
+      num_forwardings = await_queue_forwardings[queued_regions];
+      current_region = _cset->cset_region(cset_index);
+#ifdef KELVIN_DEBUG
+      log_info(gc)("Preprocessing is finished and cset is finished, worker %u is processing region %zu (cset index: %u) with %zu forwards",
+                   worker_id, current_region->index(), cset_index, num_forwardings);
+#endif
+    }
+    // Loop here so we can process this region plus any regions that have been queued up while waiting for preprocessing to finish.
+    while (true) {
+      size_t num_entries;
+      if ((num_entries = current_region->get_fwt_entries()) == 0) {
+        // We plan that this region will not be early recycled with a forwarding table. We might choose to early recycle
+        // this region without a forwarding table. Save the number of forwarded objects now, so that we can use mark-word
+        // density to prioritize no-table recycling if necessary.
+        _heap->finish_no_table_region_evacuation(current_region, num_forwardings);
+      } else {
+        // Recycle with fwt, using num_entries that are stored in the region.
+        // finish_fwt_region_evacuation() informs the free set that this region is ready to receive evacuations.
+        bool status = _heap->finish_fwt_region_evacuation(current_region);
+        if (status) {
+          fwt_regions_recycled++;
+          fwt_bytes_recycled += region_size_bytes - num_entries * entry_size_bytes;
+          if (cset_index < first_newly_unpublished) {
+            first_newly_unpublished = cset_index;
+          }
+          if (cset_index > last_newly_unpublished) {
+            last_newly_unpublished = cset_index;
+          }
+        }
+      }
+      if (queued_regions > 0) {
+        cset_index = await_queue_cset_indices[--queued_regions];
+        current_region = _cset->cset_region(cset_index);
+        num_forwardings = await_queue_forwardings[queued_regions];
+      } else {
+        break;
+      }
+    } // We have iterated through all queued regions
+  }
+  // else, there were no regions to finish, so we did no work above. In this case, we'll also do no work below
+  // since fwt_region_recycled == 0
+
+  // Update the prepared tallies if we added any fwt regions to the prepared total.
+  size_t now_prepared;
+  size_t now_prepared_bytes;
+  if (fwt_regions_recycled > 0) {
+    size_t original_prepared;
+    do {
+      original_prepared = free_set->fwt_regions_prepared();
+      now_prepared = original_prepared + fwt_regions_recycled;
+    } while (!free_set->compare_set_fwt_regions_prepared(original_prepared, now_prepared));
+    // Note: it is possible that a "publisher" sees regions prepared without the accompanying bytes prepared.
+    // We expect this to be very rare.  If it happens, it might cause a delay in transfer of reserves
+    // from Collector or OldCollector to the mutator partition. Current thought is to allow that to happen
+    // rarely rather than invest in a more expensive synchronization mechanism.
+    size_t original_prepared_bytes;
+    do {
+      original_prepared_bytes = free_set->fwt_bytes_prepared();
+      now_prepared_bytes = original_prepared_bytes + fwt_bytes_recycled;;
+    } while (!free_set->compare_set_fwt_bytes_prepared(original_prepared_bytes, now_prepared_bytes));
+    size_t original_first_unpublished;
+    do {
+      original_first_unpublished = free_set->first_unpublished_fwt();
+      if (original_first_unpublished < first_newly_unpublished) {
+        break;
+      }
+    } while (!free_set->compare_set_first_unpublished_fwt(original_first_unpublished, (size_t) first_newly_unpublished));
+    size_t original_bound_on_unpublished;
+    do {
+      original_bound_on_unpublished = free_set->upper_bound_on_unpublished_fwt();
+      if (original_bound_on_unpublished >= last_newly_unpublished + 1) {
+        break;
+      }
+    } while (!free_set->compare_set_upper_bound_on_unpublished_fwt(original_bound_on_unpublished,
+                                                                   (size_t) (last_newly_unpublished + 1)));
+  }
+  // All finished regions have been published.
+
+  // Cannot cancel evacuation if we have thread-local queued regions. We have to finish those first.
+  if ((queued_regions == 0) && _heap->check_cancelled_gc_and_yield(_concurrent)) {
+    // If we break here, publishing will happen later, when degen resumes.
+
+    // TODO: retire or relinquish any claimed early-recycle-evacuation regions before returning false.
+    return false;
+  }
+
+  // Publish if appropriate
+  if (cset_is_finished || (fwt_regions_recycled > 0)) {
+    // We intend to publish.  If we do publish, we might want to publish more than once. So we loop. While we are
+    // publishing, other workers that prepare more regions for publication are prohibited from publishing.
+    bool published;
+    do {
+      // Repeatedly publish as long as there are relevant prepared regions that remain to be published.
+      published = free_set->publish_prepared_regions(worker_id, _num_workers, _concurrent,
+                                                     cset_is_finished, _cset, _heap->mode()->is_generational());
+    } while (published);
+  } // else, there were no fwt regions recycled and the cset is not finished, so no need to publish anything.
+  return true;
+}
+
 void ShenandoahEvacuationTask::evacuate_regions(uint worker_id) {
   ShenandoahHeapRegion* r;
-  size_t fwt_regions = 0;
-  size_t region_size_words = ShenandoahHeapRegion::region_size_words();
-  size_t region_size_bytes = region_size_words * HeapWordSize;
-  size_t entry_size_words = ShenandoahEarlyRecycleInfo<true>::entry_size_words();
-  size_t entry_size_bytes = entry_size_words * HeapWordSize;
   size_t num_regions = _heap->num_regions();
   size_t cset_region_count = _cset->count();
   ShenandoahFreeSet* free_set = _heap->free_set();
+  const size_t entry_size_words = ShenandoahEarlyRecycleInfo<true>::entry_size_words();
 #define KELVIN_DEBUG
 #ifdef KELVIN_DEBUG
   log_info(gc)("ShenEvacTask::evacuate_regions(%u) is selecting fwt regions", worker_id);
@@ -3569,75 +3765,7 @@ void ShenandoahEvacuationTask::evacuate_regions(uint worker_id) {
   // Set aside enough regions for early recycle with FWT to satisfy the anticipated memory shortfall.
   // Each worker is responsible for preparing 1/_num_workers of the total shortfall
   if (_require_preprocessing) {
-    size_t total_shortfall = shortfall();
-    size_t my_shortfall = total_shortfall / _num_workers;
-    if (worker_id == 0) {
-      my_shortfall = total_shortfall - (_num_workers - 1) * my_shortfall;
-    }
-    size_t backfill = 0;
-    size_t my_preprocessed_regions = 0;
-    for (size_t i = worker_id; i < cset_region_count; i += _num_workers) {
-      // Yield but do not cancel. Once started, preprocessing must finish.
-      if (_concurrent && SuspendibleThreadSet::should_yield()) {
-        SuspendibleThreadSet::yield();
-      }
-      my_preprocessed_regions++;
-      r = _cset->cset_region(i);
-      size_t num_entries;
-      if (backfill < my_shortfall) {
-        // For now, calculate num_forwardings only for regions that we plan to early recycle with forwarding table.
-        // As the non-fwt regions are evacuated, we will update their expected forwardings. The order of regions within
-        // the early recycle regions array is approximately the order of increasing mark-word density.
-        HeapWord* tams = _ctx->top_at_mark_start(r);
-        size_t num_forwardings = _ctx->count_mark_bit_conflicts<1>(r->bottom(), tams);
-        // Objects allocated during concurrent mark are not yet recognized as "marked", so count them separately.
-        HeapWord* top = r->top();
-        for (HeapWord* p = tams; p < top; ) {
-          oop obj = cast_to_oop(p);
-          num_forwardings++;
-          p += ShenandoahForwarding::size(obj);
-        }
-        size_t num_entries = r->calculate_entries_in_forward_table(num_forwardings);
-        if (num_entries > 0) {
-          size_t early_available_words = region_size_words - entry_size_words * num_entries;
-          backfill += early_available_words;
-#ifdef KELVIN_DEBUG
-          log_info(gc)("Worker %u recycled FWT region %zu: live: %zu, %zu entries (of size %zu), available: %zu, backfill: %zu",
-                       worker_id, r->index(), r->get_live_data_words(), num_entries, entry_size_words, early_available_words,
-                       backfill);
-#endif
-          r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Planned_FWT);
-          // KELVIN TODO: we don't really need forwardings except for assertion enforcement.  (build-only)
-          // We should remove from ShenandoahHeapRegion EarlyRecycleInfo.
-          r->set_expected_forwardings(num_forwardings);
-          r->set_fwt_entries(num_entries);
-          fwt_regions++;
-#ifdef KELVIN_DEBUG
-          log_info(gc)("Worker %u sets region %zu to Planned_FWT with %zu forwardings, %zu entries",
-                       worker_id, r->index(), num_forwardings, num_entries);
-#endif
-          continue;
-        }
-      }
-      // This region will not be early recycled with forward table.
-      r->set_fwt_entries(0);
-    }
-#ifdef KELVIN_TRACE
-    log_info(gc)("Worker %u is done preprocessing my regions: %zu, fwt regions: %zu",
-                 worker_id, my_preprocessed_regions, fwt_regions);
-    log_info(gc)("  my shortfall: %zu, backfill: %zu", my_shortfall, backfill);
-#endif
-
-    // Once we identify that preprocessing is finished, other threads may consult the fields we've initialized above.
-    OrderAccess::storeload();
-
-    // Signal to all other workers that my early-release preprocessing is done.
-    size_t other_preprocessed_regions;
-    do {
-      other_preprocessed_regions = _early_recycle_preprocessed_regions.load_relaxed();
-    } while (!_early_recycle_preprocessed_regions.compare_set(other_preprocessed_regions,
-                                                              other_preprocessed_regions + my_preprocessed_regions,
-                                                              memory_order_relaxed));
+    do_preprocessing(worker_id, cset_region_count, entry_size_words);
   } else {
     // This cycle degenerated after preprocessing was finished. Redundantly, every worker signals that preprocessing is done.
     _early_recycle_preprocessed_regions.store_relaxed(cset_region_count);
@@ -3650,7 +3778,6 @@ void ShenandoahEvacuationTask::evacuate_regions(uint worker_id) {
   bool cset_is_finished = false;
   size_t num_forwardings;
   uint32_t cset_index;
-
   ShenandoahConcurrentEvacuateRegionObjectClosure cl(_heap);
 
   // Concurrent GC workers evacuate regions in order of increasing live data. They start with the regions that have
@@ -3675,165 +3802,20 @@ void ShenandoahEvacuationTask::evacuate_regions(uint worker_id) {
         continue;
       }
       // Evacuate this region.
-      // KELVIN TODO: I want to replace the evacuator with evacuate-to-early-recycled when available.
 #ifdef KELVIN_DEBUG
       log_info(gc)("ShenGenEvacTask is evacuating region %zu", r->index());
 #endif
-      cl.set_region(r);
-      evacuate_region(r, cl);
-      cl.finish_region(r);
-      num_forwardings = cl.num_forwardings();
+      num_forwardings = evacuate_region(r, cl);
     }
     bool preprocessing_finished = (_early_recycle_preprocessed_regions.load_relaxed() == cset_region_count);
     if (preprocessing_finished) {
-      size_t fwt_regions_recycled = 0;
-      size_t fwt_bytes_recycled = 0;
-      uint32_t first_newly_unpublished = cset_region_count;
-      uint32_t last_newly_unpublished = 0;
-      if (!cset_is_finished || (queued_regions > 0)) {
-        if (cset_is_finished) {
-          cset_index = await_queue_cset_indices[--queued_regions];
-          num_forwardings = await_queue_forwardings[queued_regions];
-          r = _cset->cset_region(cset_index);
-#ifdef KELVIN_DEBUG
-          log_info(gc)("Preprocessing is finished and cset is finished, worker %u is processing region %zu (cset index: %u) with %zu forwards",
-                       worker_id, r->index(), cset_index, num_forwardings);
-#endif
-        }
-#ifdef KELVIN_DEBUG
-        else {
-          log_info(gc)("Preprocessing is finished, cset not finished, worker %u is processing region %zu (cset index: %u) with %zu forwards",
-                       worker_id, r->index(), cset_index, num_forwardings);
-        }
-#endif
-        // Loop here so we can process this region, plus any regions that have been queued up while we waited
-        // for preprocessing to finish.
-        while (true) {
-          size_t num_entries;
-          if ((num_entries = r->get_fwt_entries()) == 0) {
-            // We plan that this region will not be early recycled with a forwarding table. We might choose to early recycle
-            // this region without a forwarding table. Save the number of forwarded objects now, so that we can use mark-word
-            // density to prioritize no-table recycling if necessary.
-#ifdef KELVIN_DEBUG
-            log_info(gc)("worker %u is finishing region %zu (cset index %u) with no table, forwardings: %zu",
-                         worker_id, r->index(), cset_index, num_forwardings);
-#endif
-            _heap->finish_no_table_region_evacuation(r, num_forwardings);
-          } else {
-            // Recycle with fwt, using num_entries that are stored in the region.
-            // finish_fwt_region_evacuation() informs the free set that this region is ready to receive evacuations.
-#ifdef KELVIN_DEBUG
-            log_info(gc)("worker %u is finishing region %zu (cset index %u) with forward table, forwardings: %zu",
-                         worker_id, r->index(), cset_index, num_forwardings);
-#endif
-            bool status = _heap->finish_fwt_region_evacuation(r);
-            if (status) {
-              fwt_regions_recycled++;
-              fwt_bytes_recycled += region_size_bytes - num_entries * entry_size_bytes;
-              if (cset_index < first_newly_unpublished) {
-                first_newly_unpublished = cset_index;
-              }
-              if (cset_index > last_newly_unpublished) {
-                last_newly_unpublished = cset_index;
-              }
-            }
-          }
-          if (queued_regions > 0) {
-            cset_index = await_queue_cset_indices[--queued_regions];
-            r = _cset->cset_region(cset_index);
-            num_forwardings = await_queue_forwardings[queued_regions];
-#ifdef KELVIN_DEBUG
-            log_info(gc)("worker %u is preparing to process last queued region %zu (of %zu queued regions) (cset index: %u) with forwardings: %zu",
-                         worker_id, r->index(), queued_regions + 1, cset_index, num_forwardings);
-#endif
-          } else {
-            break;
-          }
-        } // This ends the recycling loop
-      } // This ends preparation of evacuated regions
-
-      // Update the prepared tallies if we added any fwt regions to the prepared total.
-      size_t now_prepared;
-      size_t now_prepared_bytes;
-      if (fwt_regions_recycled > 0) {
-        size_t original_prepared;
-        do {
-          original_prepared = free_set->fwt_regions_prepared();
-          now_prepared = original_prepared + fwt_regions_recycled;
-        } while (!free_set->compare_set_fwt_regions_prepared(original_prepared, now_prepared));
-#ifdef KELVIN_DEBUG
-        log_info(gc)("worker %u incremented globally prepared by %zu to %zu", worker_id,
-                     fwt_regions_recycled, original_prepared + fwt_regions_recycled);
-#endif
-        // Note: it is possible that a "publisher" sees regions prepared without the accompanying bytes prepared.
-        // We expect this to be very rare.  If it happens, it might cause a delay in transfer of reserves
-        // from Collector or OldCollector to the mutator partition. Current thought is to allow that to happen
-        // rarely rather than invest in a more expensive synchronization mechanism.
-        size_t original_prepared_bytes;
-        do {
-          original_prepared_bytes = free_set->fwt_bytes_prepared();
-          now_prepared_bytes = original_prepared_bytes + fwt_bytes_recycled;;
-        } while (!free_set->compare_set_fwt_bytes_prepared(original_prepared_bytes, now_prepared_bytes));
-#ifdef KELVIN_DEBUG
-        log_info(gc)("worker %u incremented globally prepared bytes by %zu to %zu",
-                     worker_id, fwt_bytes_recycled, original_prepared_bytes + fwt_bytes_recycled);
-        log_info(gc)("worker %u prepared regions from first_unpublished: %u to last_unpublished %u",
-                     worker_id, first_newly_unpublished, last_newly_unpublished);
-        log_info(gc)(" current range of unpublished is %zu to upper bound %zu",
-                     free_set->first_unpublished_fwt(), free_set->upper_bound_on_unpublished_fwt());
-#endif
-        size_t original_first_unpublished;
-        do {
-          original_first_unpublished = free_set->first_unpublished_fwt();
-          if (original_first_unpublished < first_newly_unpublished) {
-            break;
-          }
-        } while (!free_set->compare_set_first_unpublished_fwt(original_first_unpublished, (size_t) first_newly_unpublished));
-#ifdef KELVIN_DEBUG
-        if (original_first_unpublished >= first_newly_unpublished) {
-          log_info(gc)("worker %u adjusted first_unpublished: %zu, newly: %u",
-                       worker_id, original_first_unpublished, first_newly_unpublished);
-        }
-#endif
-
-        size_t original_bound_on_unpublished;
-        do {
-          original_bound_on_unpublished = free_set->upper_bound_on_unpublished_fwt();
-          if (original_bound_on_unpublished >= last_newly_unpublished + 1) {
-            break;
-          }
-        } while (!free_set->compare_set_upper_bound_on_unpublished_fwt(original_bound_on_unpublished,
-                                                                       (size_t) (last_newly_unpublished + 1)));
-#ifdef KELVIN_DEBUG
-        if (original_bound_on_unpublished < last_newly_unpublished + 1) {
-          log_info(gc)("worker %u adjusted upper_bound_on_unpublished: %zu, newly: %u",
-                       worker_id, original_bound_on_unpublished, last_newly_unpublished + 1);
-        }
-#endif
-      }
-
-#ifdef KELVIN_SUSPENDIBLE
-      log_info(gc)("worker %u yields maybe after finishing one region in evacuate_regions(), queued regions: %zu",
-                   worker_id, queued_regions);
-#endif
-      // Cannot cancel evacuation if we have thread-local queued regions. We have to finish those first.
-      if ((queued_regions == 0) && _heap->check_cancelled_gc_and_yield(_concurrent)) {
-        // TODO: retire any claimed early-recycle-evacuation regions.
-        // If we break here, publishing will happen later, when dgen resumes.
+      if (!finish_evacuated_regions(worker_id, r, entry_size_words * HeapWordSize,
+                                    cset_is_finished, cset_index, num_forwardings, cset_region_count,
+                                    queued_regions, await_queue_cset_indices, await_queue_forwardings)) {
+        // GC was cancelled. Regions have been finished, but possibly not published.
         break;
       }
-
-      // Publish if approprriate
-      if (cset_is_finished || (fwt_regions_recycled > 0)) {
-        // We intend to publish.  If we do publish, we might want to publish more than once. So we loop. While we are
-        // publishing, other workers that prepare more regions for publication are prohibited from publishing.
-        bool published;
-        do {
-          // Repeatedly publish as long as there are relevant prepared regions that remain to be published.
-          published = free_set->publish_prepared_regions(worker_id, _num_workers, _concurrent,
-                                                         cset_is_finished, _cset, _heap->mode()->is_generational());
-        } while (published);
-      } // else, there were no fwt regions recycled and the cset is not finished, so no need to publish anything.
+      queued_regions = 0;
     } else {
       // Preprocessing is not finished. We don't know whether we should build a forwarding table for this
       // evacuated region. Remember the region in my queue while I work on evacuating more regions.
@@ -3854,23 +3836,12 @@ void ShenandoahEvacuationTask::evacuate_regions(uint worker_id) {
       } else if (queued_regions < QueueSize) {
         await_queue_forwardings[queued_regions] = num_forwardings;
         await_queue_cset_indices[queued_regions++] = cset_index;
-#ifdef KELVIN_DEBUG
-        log_info(gc)("worker %u is queueing region %zu (%zu of %zu), forwardings %zu because preprocessing is not finished",
-                     worker_id, r->index(), queued_regions, QueueSize, num_forwardings);
-#endif
         if (queued_regions == QueueSize) {
-#ifdef KELVIN_DEBUG
-          log_info(gc)("worker %u is going to spin some cycles while we wait for preprocessing", worker_id);
-#endif
           // The queue is full. Do not evacuate another region until preprocessing is done since we have nowhere
           // to store yet another region for preparation.
           uint32_t yields = 0;
           while (_early_recycle_preprocessed_regions.load_relaxed() != cset_region_count) {
             yield_or_sleep(yields);
-#ifdef KELVIN_SUSPENDIBLE
-            log_info(gc)("worker %u checks for yield in full queues if _concurrent: %s",
-                         worker_id, _concurrent? "true": "false");
-#endif
             if (_concurrent) {
               if (SuspendibleThreadSet::should_yield()) {
                 SuspendibleThreadSet::yield();
@@ -3880,7 +3851,7 @@ void ShenandoahEvacuationTask::evacuate_regions(uint worker_id) {
         }
       }
     } // This finishes the else branch for (!preprocessing_finished)
-    if (cset_is_finished) {
+    if (cset_is_finished && (queued_regions == 0)) {
       break;
     }
   } // This ends the "while (true)" loop.

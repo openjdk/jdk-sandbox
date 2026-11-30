@@ -1051,7 +1051,12 @@ protected:
   Atomic<size_t> _early_recycle_preprocessed_regions;
 
   void yield_or_sleep(uint32_t &yields);
-  void evacuate_region(ShenandoahHeapRegion* r, ShenandoahConcurrentEvacuateRegionObjectClosure& cl);
+  void do_preprocessing(uint worker_id, size_t cset_region_count, size_t entry_size_words);
+  uint32_t evacuate_region(ShenandoahHeapRegion* r, ShenandoahConcurrentEvacuateRegionObjectClosure& cl);
+  bool finish_evacuated_regions(uint worker_id, ShenandoahHeapRegion* current_region, size_t entry_size_bytes,
+                                bool cset_is_finished, uint32_t cset_index, size_t num_forwardings,
+                                size_t cset_region_count, size_t queued_regions,
+                                uint32_t await_queue_cset_indices[], uint32_t await_queue_forwardings[]);
   void do_work(uint worker_id);
 
   virtual size_t shortfall() const;
