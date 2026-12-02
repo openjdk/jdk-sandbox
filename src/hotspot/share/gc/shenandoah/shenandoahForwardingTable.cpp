@@ -184,7 +184,7 @@ static uint32_t next_prime(uint32_t n, uint32_t limit) {
 // Returns 0 if cannot build forwarding table.
 template <bool use_forward_table>
 template <class Entry, bool b, typename>
-uint32_t ShenandoahEarlyRecycleInfo<use_forward_table>::compute_entries(uint32_t num_forwardings) {
+uint32_t ShenandoahEarlyRecycleInfo<use_forward_table>::compute_entries(uint32_t num_forwardings, bool avoid_markword_conflicts) {
   // Find the minimum hashtable that satisfies the target load factor. Live
   // object headers falling within the table's range are unusable slots; the
   // search below grows the table to keep enough usable slots.
@@ -241,86 +241,88 @@ uint32_t ShenandoahEarlyRecycleInfo<use_forward_table>::compute_entries(uint32_t
                  _region->index(), num_forwardings, num_required_entries, p2i(last_table_start));
 #endif
 
-    HeapWord* table_start = last_table_start;
-    uint32_t additional_unusable_entries = ctx->count_mark_bit_conflicts<entry_words>(last_table_start, top);
-    unusable_entries += additional_unusable_entries;
-    num_required_entries = ((num_forwardings + unusable_entries) * 100 + lf - 1) / lf;
-    HeapWord* new_table_start = align_down(end - num_required_entries * entry_words, entry_obj_align);
-    num_table_entries = (end - new_table_start) / entry_words;
-    if (new_table_start <= bottom) {
-      log_info(gc)("Forwarding table build failed for region %zu: "
-                   "table_entries=%u unusable=%u required=%u num_forwardings=%u region_words=%u",
-                   _region->index(), num_table_entries, unusable_entries, num_required_entries, num_forwardings,
-                   (uint32_t) pointer_delta(end, bottom));
-      return 0;
-    }
-    // num_table_entries may be larger than num_required_entries in case of "large object alignment".
-    assert(num_table_entries >= num_required_entries, "sanity");
-
-#ifdef KELVIN_DEBUG
-    log_info(gc)("[%zu] loop prologue, additional unusable: %u, unusable: %u, num_table_entries: %u, lf: %u",
-                 _region->index(), additional_unusable_entries, unusable_entries, num_table_entries,
-                 (100 * (num_forwardings + unusable_entries)) / num_table_entries);
-#endif
-
-    while (true) {
-      // Loop invariant:
-      //       num_forwadings is the number of forwarding entries that the table must hold
-      // Loop body precondition:
-      //      new_table_start represents most recent guess for start address of fwt
-      //          table_start represents previous guess for start address of fwt
-      //     unusable_entries is the number of unusable entries between table_start and end
-      // num_required_entries is the size of the table that is required to honor the load factor given
-      //                      that num_forwardings plus unusable_entries are being consumed
-      //
-      // So new_table_start is based on num_required_entries, which is based on unusable_entries for table_start.
-      // To decide whether table_start is a good enough guess, we have to check whether there are more unusable_entries
-      // between new_table_start and table_start.
-#ifdef KELVIN_DEBUG
-      if (new_table_start > table_start) {
-        log_info(gc)("WTF! new_table_start: " PTR_FORMAT ", table_start: " PTR_FORMAT,
-                     p2i(new_table_start), p2i(table_start));
-        log_info(gc)(" region is %zu, last_table_start: " PTR_FORMAT, _region->index(), p2i(last_table_start));
-        log_info(gc)(" num_table_entries: %u, unusable_entries: %u", num_table_entries, unusable_entries);
-        log_info(gc)(" bottom: " PTR_FORMAT ", top: " PTR_FORMAT ", end: " PTR_FORMAT,
-                     p2i(_region->bottom()), p2i(_region->top()), p2i(_region->end()));
-      }
-#endif
-      assert(new_table_start >= bottom, "table start must be in region");
-      additional_unusable_entries = ctx->count_mark_bit_conflicts<entry_words>(new_table_start, table_start);
+    if (avoid_markword_conflicts) {
+      HeapWord* table_start = last_table_start;
+      uint32_t additional_unusable_entries = ctx->count_mark_bit_conflicts<entry_words>(last_table_start, top);
       unusable_entries += additional_unusable_entries;
+      num_required_entries = ((num_forwardings + unusable_entries) * 100 + lf - 1) / lf;
+      HeapWord* new_table_start = align_down(end - num_required_entries * entry_words, entry_obj_align);
+      num_table_entries = (end - new_table_start) / entry_words;
+      if (new_table_start <= bottom) {
+        log_info(gc)("Forwarding table build failed for region %zu: "
+                     "table_entries=%u unusable=%u required=%u num_forwardings=%u region_words=%u",
+                     _region->index(), num_table_entries, unusable_entries, num_required_entries, num_forwardings,
+                     (uint32_t) pointer_delta(end, bottom));
+        return 0;
+      }
+      // num_table_entries may be larger than num_required_entries in case of "large object alignment".
+      assert(num_table_entries >= num_required_entries, "sanity");
 
 #ifdef KELVIN_DEBUG
-      log_info(gc)("[%zu] loop body, additional unusable: %u, unusable: %u, num_table_entries: %u, lf: %u",
+      log_info(gc)("[%zu] loop prologue, additional unusable: %u, unusable: %u, num_table_entries: %u, lf: %u",
                    _region->index(), additional_unusable_entries, unusable_entries, num_table_entries,
                    (100 * (num_forwardings + unusable_entries)) / num_table_entries);
-      log_info(gc)("[%zu] loop body, new_table_start: " PTR_FORMAT ", table_start: " PTR_FORMAT,
-                   _region->index(), p2i(new_table_start), p2i(table_start));
 #endif
-      table_start = new_table_start;
 
-      if ((100 * (num_forwardings + unusable_entries)) / num_table_entries <= lf) {
-        // We've found our result, as represented by table_start, num_table_entries, unusable_entries.
-        break;
-      } else {
-        // Recompute num_required_entries because unusable_entries has increased since it was last computed.
-        num_required_entries = ((num_forwardings + unusable_entries) * 100 + lf - 1) / lf;
-        table_start = new_table_start;
-        new_table_start = align_down(end - num_required_entries * entry_words, entry_obj_align);
-        num_table_entries = (end - new_table_start) / entry_words;
-        // num_table_entries may be larger than num_required_entries in case of "large object alignment".
-        assert(num_table_entries >= num_required_entries, "sanity");
+      while (true) {
+        // Loop invariant:
+        //       num_forwadings is the number of forwarding entries that the table must hold
+        // Loop body precondition:
+        //      new_table_start represents most recent guess for start address of fwt
+        //          table_start represents previous guess for start address of fwt
+        //     unusable_entries is the number of unusable entries between table_start and end
+        // num_required_entries is the size of the table that is required to honor the load factor given
+        //                      that num_forwardings plus unusable_entries are being consumed
+        //
+        // So new_table_start is based on num_required_entries, which is based on unusable_entries for table_start.
+        // To decide whether table_start is a good enough guess, we have to check whether there are more unusable_entries
+        // between new_table_start and table_start.
 #ifdef KELVIN_DEBUG
-        log_info(gc)("[%zu] bottom of loop body, recomputed num_required_entries: %u, new_table_start: " PTR_FORMAT,
-                     _region->index(), num_required_entries, p2i(new_table_start));
+        if (new_table_start > table_start) {
+          log_info(gc)("WTF! new_table_start: " PTR_FORMAT ", table_start: " PTR_FORMAT,
+                       p2i(new_table_start), p2i(table_start));
+          log_info(gc)(" region is %zu, last_table_start: " PTR_FORMAT, _region->index(), p2i(last_table_start));
+          log_info(gc)(" num_table_entries: %u, unusable_entries: %u", num_table_entries, unusable_entries);
+          log_info(gc)(" bottom: " PTR_FORMAT ", top: " PTR_FORMAT ", end: " PTR_FORMAT,
+                       p2i(_region->bottom()), p2i(_region->top()), p2i(_region->end()));
+        }
 #endif
-        if (new_table_start <= bottom) {
-          table_start = bottom;     // Force loop to abort with failure condition.
-          num_table_entries = unusable_entries = 0;
+        assert(new_table_start >= bottom, "table start must be in region");
+        additional_unusable_entries = ctx->count_mark_bit_conflicts<entry_words>(new_table_start, table_start);
+        unusable_entries += additional_unusable_entries;
+
+#ifdef KELVIN_DEBUG
+        log_info(gc)("[%zu] loop body, additional unusable: %u, unusable: %u, num_table_entries: %u, lf: %u",
+                     _region->index(), additional_unusable_entries, unusable_entries, num_table_entries,
+                     (100 * (num_forwardings + unusable_entries)) / num_table_entries);
+        log_info(gc)("[%zu] loop body, new_table_start: " PTR_FORMAT ", table_start: " PTR_FORMAT,
+                     _region->index(), p2i(new_table_start), p2i(table_start));
+#endif
+        table_start = new_table_start;
+
+        if ((100 * (num_forwardings + unusable_entries)) / num_table_entries <= lf) {
+          // We've found our result, as represented by table_start, num_table_entries, unusable_entries.
           break;
+        } else {
+          // Recompute num_required_entries because unusable_entries has increased since it was last computed.
+          num_required_entries = ((num_forwardings + unusable_entries) * 100 + lf - 1) / lf;
+          table_start = new_table_start;
+          new_table_start = align_down(end - num_required_entries * entry_words, entry_obj_align);
+          num_table_entries = (end - new_table_start) / entry_words;
+          // num_table_entries may be larger than num_required_entries in case of "large object alignment".
+          assert(num_table_entries >= num_required_entries, "sanity");
+#ifdef KELVIN_DEBUG
+          log_info(gc)("[%zu] bottom of loop body, recomputed num_required_entries: %u, new_table_start: " PTR_FORMAT,
+                       _region->index(), num_required_entries, p2i(new_table_start));
+#endif
+          if (new_table_start <= bottom) {
+            table_start = bottom;     // Force loop to abort with failure condition.
+            num_table_entries = unusable_entries = 0;
+            break;
+          }
         }
       }
-    }
+    } // else, no need to avoid_markword_conflicts: unusable_entries is 0.
   }
 
 #ifdef KELVIN_NICE_TO_HAVE
@@ -955,8 +957,8 @@ template bool ShenandoahEarlyRecycleInfo<true>::build<CompactFwdTableEntry, true
 template void ShenandoahEarlyRecycleInfo<true>::prune_collision_chains<FwdTableEntry, true, void>();
 template void ShenandoahEarlyRecycleInfo<true>::prune_collision_chains<CompactFwdTableEntry, true, void>();
 
-template uint32_t ShenandoahEarlyRecycleInfo<true>::compute_entries<CompactFwdTableEntry, true, void>(uint32_t);
-template uint32_t ShenandoahEarlyRecycleInfo<true>::compute_entries<FwdTableEntry, true, void>(uint32_t);
+template uint32_t ShenandoahEarlyRecycleInfo<true>::compute_entries<CompactFwdTableEntry, true, void>(uint32_t, bool);
+template uint32_t ShenandoahEarlyRecycleInfo<true>::compute_entries<FwdTableEntry, true, void>(uint32_t, bool);
 
 
 #endif

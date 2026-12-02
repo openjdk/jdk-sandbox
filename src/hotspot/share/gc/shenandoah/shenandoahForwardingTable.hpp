@@ -441,7 +441,7 @@ public:
   static void initialize_globals();
 
   template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == true>>
-  uint32_t compute_entries(uint32_t num_forwardings);
+  uint32_t compute_entries(uint32_t num_forwardings, bool avoid_markword_conflicts = true);
 
   template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == true>>
   bool build();
