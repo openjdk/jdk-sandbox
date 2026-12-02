@@ -940,81 +940,14 @@ private:
   uint   _injected_pin_count;
 };
 
-// Kelvin TODO:
-//  If we cannot replenish our early recycle allocation region when necessary, maybe we should suspend the evacuation
-//  effort:
-//   1. Resume when early-recycle memory is made available by some other GC worker thread, and/or
-//   2. Allow some other GC worker thread who presumably has available early-recycle memory to finish the evacuation
-//
-//  The current approach is to push forward, using free-set evacuations whenever early recycle memory is not available
-//  to me.  The suspicion is that this:
-//   1. Increases the likelihood of OOM during evac because I may have transferred free-set reserves to mutator, but
-//      but the GC workers are too greedy and their early recycle memory is not distributed fairly across all workers
-//      (because they take entire regions at a time).
-//   2. This may reduce our effectiveness in consuming as much memory as possible during evacuation by gc workers.
-//      At the end of evacuation, we'll give all the unexpended memory to mutators. We may have been unable to
-//      effectively expend much of the memory because we redirected too many evacuations to the free set.
-//
-// An alternative mitigation would be to not give entire regions at a time to the evacuating GC workers.  The downside
-// of this is that we cannot as easily reclaim the unexpended memory in retired PLAB/GCLABs when a GC worker finishes
-// with large amounts of memory in its evacuating LABs.
-
-
-// Use this evacuator when we are evacuating into early recycled memory with forward table.
-class alignas(SHENANDOAH_CACHE_LINE_SIZE) ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure : public ObjectClosure {
-private:
-  // If we are unable to claim an early recycle region to hold the results of evacuation, we'll do heap evacuation,
-  // using the free-set reserves. We do MaxHeapEvacuatedBeforeRetryEarlyRecycle heap evacuations before retrying our
-  // attempt to claim an early evacuation region.
-  static const size_t MaxHeapEvacuatedBeforeRetryEarlyRecycle = 32;
-
-  ShenandoahHeap* const _heap;
-  ShenandoahHeapRegion* const _region;
-  Thread* const _thread;
-  ShenandoahMarkingContext* const _context;
-  HeapWord* _tams;
-  HeapWord* _alloc_region_bottom;
-
-  // Pack the following fields so that we can fit in a cache line.
-
-  // Largest region is 32MB == 33_554_432 bytes == 4_194_304 aligned locations.
-  //  uint32_t can count to 4_294_967_296
-  
-  uint32_t _bump_alloc_offset;
-  uint32_t _conflict_offset;
-  uint32_t _end_of_allocatable_offset;
-  uint32_t _num_forwardings;
-  uint32_t _heap_evacuated_objects;
-
-private:
-  inline bool advance_bump_to_unmarked();
-  inline bool initialize_early_recycle_region(ShenandoahHeapRegion* r);
-
-  // Establish a new early recycle young region, returning true iff successful. Establishing a new early recycle region consists
-  // of overwriting the _alloc_regions_bottom, _bump_alloc_offset, _end_of_allocatable_offset, and _conflict_offset fields
-  // of this thread-local closure instance.
-  inline bool try_establish_new_early_recycle_region();
-  inline void retire_early_recycled_region();
-
-public:
-  // Declared static because we only need one value of this variable. Cannot be declared and initailized as const static
-  // because ShenandoahHeap::min_fill_size() is not "constexpr".  Initialize in the constructor.
-  static size_t _min_fill_size;
-
-  ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure(ShenandoahHeap* heap, ShenandoahHeapRegion* r,
-                                                              ShenandoahHeapRegion* alloc_region);
-  ~ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure();
-
-  void do_object(oop p) final;
-  inline size_t num_forwardings() const;
-};
-
-class ShenandoahConcurrentEvacuateRegionObjectClosure : public ObjectClosure {
+class alignas(SHENANDOAH_CACHE_LINE_SIZE) ShenandoahConcurrentEvacuateRegionObjectClosure : public ObjectClosure {
 private:
   ShenandoahHeap* const _heap;
   Thread* const _thread;
   ShenandoahMarkingContext* const _context;
   HeapWord* _tams;
+
+  size_t _num_forwardings;
 
   // claimed_for_survivors receives evacuations to young (generational) or to global (non-generational).
   ShenandoahHeapRegion* _claimed_for_survivors;
@@ -1033,16 +966,15 @@ private:
   HeapWord* _survivor_next_conflict;
   HeapWord* _old_next_conflict;
 
-  size_t _num_forwardings;
+  // If we exhaust early-recycle regions during evacuation of the current region, use free-set reserves for the remaining
+  // evacuations from the current region.  Refresh these state variables at start of each region to be evacuated.
+  bool _abandon_old_early_recycle_evacs;
+  bool _abandon_survivor_early_recycle_evacs;
 
   unsigned char _source_region_age;
   bool _mode_is_generational;
   // True iff mode_is_generational and source region is old or source region is aged.
   bool _all_evac_to_old;
-  bool _abandon_old_early_recycle_evacs;
-  // If we exhaust early-recycle regions during evacuation of the current region, use free-set reserves for the remaining
-  // evacuations from the current region.  Refresh this state variable at start of next region to be evacuated.
-  bool _abandon_survivor_early_recycle_evacs;
 
 public:
   ShenandoahConcurrentEvacuateRegionObjectClosure(ShenandoahHeap* heap);

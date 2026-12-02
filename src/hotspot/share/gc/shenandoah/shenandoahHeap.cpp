@@ -112,8 +112,6 @@
 #include "gc/shenandoah/shenandoahJfrSupport.hpp"
 #endif
 
-size_t ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::_min_fill_size = 0;
-
 class ShenandoahPretouchHeapTask : public WorkerTask {
 private:
   ShenandoahRegionIterator _regions;
@@ -3242,191 +3240,13 @@ ShenandoahHeapLocker::ShenandoahHeapLocker(ShenandoahHeapLock* lock, bool allow_
   _lock->lock(allow_block_for_safepoint);
 }
 
-ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure(
-  ShenandoahHeap* heap, ShenandoahHeapRegion* r, ShenandoahHeapRegion* alloc_region) :
-    _heap(heap), _region(r), _thread(Thread::current()), _context(heap->marking_context()),
-    _tams(_context->top_at_mark_start(_region)), _num_forwardings(0), _heap_evacuated_objects(0) {
-  initialize_early_recycle_region(alloc_region);
-  if (_min_fill_size == 0) {
-    _min_fill_size = ShenandoahHeap::min_fill_size();
-  }
-}
-
-ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::~ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure() {
-  _context->capture_top_at_mark_start(_region);
-  if (_alloc_region_bottom != nullptr) {
-    retire_early_recycled_region();
-  }
-}
-
-void ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::do_object(oop p) {
-  shenandoah_assert_marked(nullptr, p);
-  _num_forwardings++;
-  if (!p->is_forwarded()) {
-    size_t size = ShenandoahForwarding::size(p);
-    assert(_conflict_offset > _bump_alloc_offset, "invariant");
-    assert(_region->affiliation() == ShenandoahAffiliation::YOUNG_GENERATION, "This code for single-gen Shenandoah only");
-    const ShenandoahAffiliation target_gen = ShenandoahAffiliation::YOUNG_GENERATION;
-    oop fwd = nullptr;
-    bool free_set_evac_attempted = false;
-    HeapWord* copy = nullptr;
-    if (_alloc_region_bottom != nullptr) {
-      // Speculate that early recycle allocation is successful, then confirm below
-      copy = _alloc_region_bottom + _bump_alloc_offset;
-      // Normally, allocation is satisfied immediately and there's no need to iterate.
-      while (_bump_alloc_offset + size > _end_of_allocatable_offset) {
-        size_t available_words = _end_of_allocatable_offset - _bump_alloc_offset;
-        if (available_words > PLAB::min_size()) {
-          // Let's not retire this region. Instead, send only this allocation request to the free-set evacuator.
-          fwd = _heap->evacuate_object(p, _thread);
-          //log_info(gc)("evacuated object: " PTR_FORMAT ", to: " PTR_FORMAT, p2i(p), p2i(fwd));
-          free_set_evac_attempted = true;
-          break;
-        } else {
-          // Retire the region and try to allocate within a replacement region.
-          retire_early_recycled_region();
-          if (try_establish_new_early_recycle_region()) {
-            // We've replaced the early recycle region.  At top of loop, we will confirm that new region has sufficient
-            // memory to satisfy our allocation request.
-            copy = _alloc_region_bottom + _bump_alloc_offset;
-          } else {
-            // We were unable to claim an early recycled region. Fall back to free-set evacuator for now.
-            assert(_alloc_region_bottom == nullptr, "Early recycle was just retired");
-            fwd = _heap->evacuate_object(p, _thread);
-            //log_info(gc)("evacuated object: " PTR_FORMAT ", to: " PTR_FORMAT, p2i(p), p2i(fwd));
-            free_set_evac_attempted = true;
-            break;
-          }
-        }
-      }
-      // The loop terminated because the early recycle region has sufficient memory to hold the evacuated object, or
-      // because we successfully allocated from free-set partition. If early recycled memory is available, it is identified
-      // by copy.
-      if (free_set_evac_attempted) {
-        // We chose to evacuate with free-set evacuator, so ignore our efforts to allocate a copy in the early recycled region.
-        copy = nullptr;
-      }
-    } else {
-      // We're here because we previously depleted our early recycle region and were unable to reclaim a new one. Under
-      // normal operating conditions, we expect it to be rare that we're on this control path, because normally we are
-      // able to recycle regions much faster than the need to allocate from their memory.
-      fwd = _heap->evacuate_object(p, _thread);
-      free_set_evac_attempted = true;
-      if (_heap_evacuated_objects++ > MaxHeapEvacuatedBeforeRetryEarlyRecycle) {
-        try_establish_new_early_recycle_region();
-        // if successful, next do_object() call  will find the region is present and use it.
-      }
-    }
-
-    if (fwd == nullptr && free_set_evac_attempted) {
-      // Object has not been evacuated because neither the freeset nor the early-recycled memory was adequate for the need.
-    } else if (fwd == nullptr) {
-      // The forwarding was not done by the free-set evacuator because we intend to supply the memory from early allocatable.
-#ifdef ASSERT
-      // Code for randomizing OOMDuringEvacALot is copied from try_evacuate_object().  Instead of returning result,
-      // we fall through to code below to execute the code that normally follows return from try_evacuate_object().
-      if (ShenandoahOOMDuringEvacALot && (os::random() & 1) == 0) { // Simulate OOM every ~2nd slow-path call.
-        // In the calls to _heap->evacuate_objects(), we handle the case that the free-set allocator experiences OOM during
-        // evac a lot.  Here, we handle the case that early-recycle evacuator experiences OOM during evac a lot.
-        _heap->control_thread()->handle_alloc_failure_evac(size);
-
-        // Install the self-forwarded bit on p so other evacuators/LRBs see the object as "already handled and do not try to
-        // evacuate". The CAS may fail if another thread concurrently installed a real forwardee (they succeeded where we
-        // failed) or self-forwarded first.
-        markWord old_mark = p->mark();
-        if (old_mark.is_forwarded()) {
-          // Someone else forwarded this object.  Proceed with business as usual.
-        } else {
-          oop winner = ShenandoahForwarding::try_forward_to_self(p, old_mark);
-          if (winner == nullptr) {
-            // We own the self-forwarding. Flag the region so the degen/full GC entry drain knows to scan it for self_fwd 
-            // bits to clear.
-            _region->set_has_self_forwards();
-            // I am my own copy.
-#ifdef ASSERT
-            fwd = p;
-#endif
-          } else {
-            // Some other thread copied the object which I was unable to copy.
-#ifdef ASSERT
-            fwd = winner;
-#endif
-          }
-        }
-        // We intentionally tried to OOMDurinvEvacAlot. It may be that this causes self-forwarding and OOM-during evac
-        // recovery. But it may also be that some other successfully evacuated object p, so there is not recovery required.
-        // In either case, the heap should be coherent at this point.
-      } else {
-#endif
-        assert(copy != nullptr, "Precondition for this code path");
-        if (ShenandoahEvacTracking) {
-          _heap->evac_tracker()->begin_evacuation(_thread, size * HeapWordSize, _region->affiliation(), target_gen);
-        }
-
-        // Copy the object:
-        Copy::aligned_disjoint_words(cast_from_oop<HeapWord*>(p), copy, size);
-        oop copy_val = cast_to_oop(copy);
-
-        // Relativize stack chunks before publishing the copy. After the forwarding CAS,
-        // mutators can see the copy and thaw it via the fast path if flags == 0. We must
-        // relativize derived pointers and set gc_mode before that happens. Skip if the
-        // copy's mark word is already a forwarding pointer (another thread won the race
-        // and overwrote the original's header before we copied it).
-        if (!ShenandoahForwarding::is_forwarded(copy_val)) {
-          ContinuationGCSupport::relativize_stack_chunk(copy_val);
-        }
-
-        // Try to install the new forwarding pointer.
-        oop winner = ShenandoahForwarding::try_update_forwardee(p, copy_val);
-#ifdef ASSERT
-        fwd = winner;
-#endif
-        if (winner == copy_val) {
-          // Successfully evacuated. Our copy is now the public one!
-          shenandoah_assert_correct(nullptr, copy_val);
-          if (ShenandoahEvacTracking) {
-            _heap->evac_tracker()->end_evacuation(_thread, size * HeapWordSize, _region->affiliation(), target_gen);
-          }
-          // Successful copy, advance top
-          _bump_alloc_offset += size;
-          if (!advance_bump_to_unmarked()) {
-            // We had a successful allocation, but there is nothing left in this early recycled region. Try to claim another.
-            try_establish_new_early_recycle_region();
-            // Next invocation of do_object() will find the newly claimed region and use it if try succeeds.
-          }
-        } else {
-          // We failed to install our forwarding pointer because some other thread won the race. We have not yet adjusted
-          // the bump allocation pointer. Don't adjust. This allows the speculatively copied object's memory to be reused.
-        }
-#ifdef ASSERT
-      }
-#endif
-    } else {
-      // fwd != nullptr: the object was evacuated by free_set evacuator
-    }
-#ifdef ASSERT
-    assert(fwd != nullptr, "Self forward if not evacuated");
-    shenandoah_assert_correct(nullptr, fwd);
-#endif
-  } // else, p is already forwarded.  I don't have to do anything except make sure p is marked if above TAMS
-
-  if (ShenandoahCSetAllocationForwardingTable) {
-    // Regardless of who forwarded this object, explicitly mark it in preparation for construction of region's forwarding table.
-    bool upgraded = false;
-    if (cast_from_oop<HeapWord*>(p) >= _tams) {
-      _context->mark_strong_ignore_tams(p, upgraded);
-      assert(!upgraded, "should be first mark");
-    }
-    assert(_context->is_marked(p), "must be marked");
-  }
-}
-
 ShenandoahConcurrentEvacuateRegionObjectClosure::ShenandoahConcurrentEvacuateRegionObjectClosure(ShenandoahHeap* heap) :
-    _heap(heap), _thread(Thread::current()), _context(heap->marking_context()), _tams(nullptr),
+    _heap(heap), _thread(Thread::current()), _context(heap->marking_context()), _tams(nullptr), _num_forwardings(0), 
     _claimed_for_survivors(nullptr), _claimed_for_old(nullptr), _survivor_top(nullptr), _old_top(nullptr),
     _survivor_alloc_end(nullptr), _old_alloc_end(nullptr), _survivor_next_conflict(nullptr), _old_next_conflict(nullptr),
-    _num_forwardings(0), _source_region_age(0), _mode_is_generational(heap->mode()->is_generational()),
-    _all_evac_to_old(false), _abandon_old_early_recycle_evacs(true), _abandon_survivor_early_recycle_evacs(true) {
+    _abandon_old_early_recycle_evacs(true), _abandon_survivor_early_recycle_evacs(true),
+    _source_region_age(0), _mode_is_generational(heap->mode()->is_generational()),
+    _all_evac_to_old(false) {
 }
 
 ShenandoahConcurrentEvacuateRegionObjectClosure::~ShenandoahConcurrentEvacuateRegionObjectClosure() {
@@ -3441,6 +3261,9 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
       _all_evac_to_old = true;
       if (_claimed_for_survivors != nullptr) {
         _claimed_for_survivors->set_top(_survivor_top);
+        if (_survivor_top > _claimed_for_survivors->bottom()) {
+          _claimed_for_survivors->set_affiliation(YOUNG_GENERATION);
+        }
         free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
         _claimed_for_survivors = nullptr;
       }
@@ -3490,11 +3313,17 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::cancel_evacuations() {
   ShenandoahFreeSet* free_set = _heap->free_set();
   if (_claimed_for_survivors != nullptr) {
     _claimed_for_survivors->set_top(_survivor_top);
+    if (_survivor_top > _claimed_for_survivors->bottom()) {
+      _claimed_for_survivors->set_affiliation(YOUNG_GENERATION);
+    }
     free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
     _claimed_for_survivors = nullptr;
   }
   if (_mode_is_generational && (_claimed_for_old != nullptr)) {
     _claimed_for_old->set_top(_old_top);
+    if (_old_top > _claimed_for_old->bottom()) {
+      _claimed_for_old->set_affiliation(OLD_GENERATION);
+    }
     free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_old);
     _claimed_for_old = nullptr;
   }

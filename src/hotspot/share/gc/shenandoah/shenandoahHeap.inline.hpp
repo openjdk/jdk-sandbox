@@ -676,68 +676,6 @@ inline ShenandoahMarkingContext* ShenandoahHeap::marking_context() const {
   return _marking_context;
 }
 
-inline bool ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::advance_bump_to_unmarked() {
-  // KELVIN TODO: USE _CONTEXT->GET_NEXT_UNMARKED();
-  for (size_t pad = 0; true; pad++) {
-    if ((pad == 0) || (pad >= _min_fill_size)) {
-      if (_bump_alloc_offset + pad >= _end_of_allocatable_offset) {
-        // out of memory in this region.  Retire it.
-        retire_early_recycled_region();
-        return false;
-      }
-      if (!_context->is_marked_ignore_tams(_alloc_region_bottom + _bump_alloc_offset + pad)) {
-        // This is a good start location.  We don't fill for single-gen Shenandoah, but we would need to
-        // fill if we were preparing this region for OldCollector allocations.
-        _bump_alloc_offset += pad;
-        if (_bump_alloc_offset >= _conflict_offset) {
-          _conflict_offset =
-            _context->get_next_marked_addr_ignore_tams(_alloc_region_bottom + pad,
-                                                       _alloc_region_bottom + _end_of_allocatable_offset) - _alloc_region_bottom;
-        }
-        return true;
-      }
-    }
-    // Continue, trying a larger value of pad
-  }
-}
-
-inline bool ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::initialize_early_recycle_region(ShenandoahHeapRegion* r) {
-  if (r == nullptr) {
-    return false;
-  } else {
-    _alloc_region_bottom = r->bottom();
-    _bump_alloc_offset = r->top() - _alloc_region_bottom;
-    _end_of_allocatable_offset = r->alloc_end() - _alloc_region_bottom;
-    _conflict_offset = _bump_alloc_offset;
-    return advance_bump_to_unmarked();
-  }
-}
-
-inline bool ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::try_establish_new_early_recycle_region() {
-  ShenandoahFreeSet* free_set = _heap->free_set();
-  ShenandoahHeapRegion* r = free_set->gc_worker_claim_early_recycle_survivor_region();
-  if (r != nullptr) {
-    initialize_early_recycle_region(r);
-    return true;
-  } else {
-    _heap_evacuated_objects = 0;
-    return false;
-  }
-}
-
-inline void ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::retire_early_recycled_region() {
-  ShenandoahFreeSet* free_set = _heap->free_set();
-  ShenandoahHeapRegion* r = _heap->heap_region_containing(_alloc_region_bottom);
-  // Any memory not allocated here is made available to some future consumer of this retired region.
-  r->set_top(_alloc_region_bottom + _bump_alloc_offset);
-  free_set->gc_worker_retire_early_recycle_region(r);
-  _alloc_region_bottom = nullptr; // until someone replaces this early recycled region with a new one
-}
-
-inline size_t ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::num_forwardings() const {
-  return _num_forwardings;
-}
-
 inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_in_old(size_t size) {
   while (true) {
     if (_old_top < _old_next_conflict) {
@@ -760,7 +698,7 @@ inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_all
           }
         } else {
           // We don't want to retire this _claimed_for_old because it still has lots of memory, but not enough
-          // to satisfy the current request.  Return nullptr to force conventional evacuation to free set reserves.
+          // to satisfy the current request.  Return nullptr to force conventional evacuation to free-set reserves.
           return nullptr;
         }
       }
@@ -771,7 +709,7 @@ inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_all
       _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
       if (_old_next_conflict == _old_top) {
         _old_top = _context->get_next_unmarked_addr_ignore_tams(_old_top, _old_alloc_end);
-        // We've already reserved sufficient fill space.  No need to additional padding here.
+        // We've already reserved sufficient fill space.  No need for additional padding here.
         _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
       }
       // _old_alloc_end is not changed.  Retry the allocation with updated _old_next_conflit.
@@ -811,7 +749,7 @@ HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_i
           }
         } else {
           // We don't want to retire this _claimed_for_survivor because it still has lots of memory, but not enough
-          // to satisfy the current request.  Return nullptr to force conventional evacuation to free set reserves.
+          // to satisfy the current request.  Return nullptr to force conventional evacuation to free-set reserves.
           return nullptr;
         }
       }
@@ -822,7 +760,7 @@ HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_i
       _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
       if (_survivor_next_conflict == _survivor_top) {
         _survivor_top = _context->get_next_unmarked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
-        // We've already reserved sufficient fill space.  No need to additional padding here.
+        // We've already reserved sufficient fill space.  No need for additional padding here.
         _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
       }
       // _survivor_alloc_end is not changed.  Retry the allocation with updated _survivor_next_conflit.
@@ -912,7 +850,7 @@ inline void ShenandoahConcurrentEvacuateRegionObjectClosure::do_object(oop p) {
       // Else, someone else's copy is the winner.  Abandon our copy and do not advance top.
     } else {
       // We failed to find early-recycled memory for copy so try conventional evacuation to free-set reserves.
-      oop fwd = _heap->evacuate_object(p, _thread);
+      _heap->evacuate_object(p, _thread);
     }
   }
 
