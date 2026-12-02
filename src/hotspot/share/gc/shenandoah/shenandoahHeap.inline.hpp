@@ -715,7 +715,7 @@ inline bool ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::initial
 
 inline bool ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::try_establish_new_early_recycle_region() {
   ShenandoahFreeSet* free_set = _heap->free_set();
-  ShenandoahHeapRegion* r = free_set->gc_worker_claim_early_recycle_young_region();
+  ShenandoahHeapRegion* r = free_set->gc_worker_claim_early_recycle_survivor_region();
   if (r != nullptr) {
     initialize_early_recycle_region(r);
     return true;
@@ -738,12 +738,182 @@ inline size_t ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::num_f
   return _num_forwardings;
 }
 
+inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_in_old(size_t size) {
+  while (true) {
+    if (_old_top < _old_next_conflict) {
+      if (_old_top + size < _old_alloc_end) {
+        return _old_top;
+      } else {
+        if (_old_top + PLAB::min_size() > _old_alloc_end) {
+          // Retire this region
+          _claimed_for_old->set_top(_old_top);
+          ShenandoahFreeSet* free_set = _heap->free_set();
+          free_set->gc_worker_retire_early_recycle_region(_claimed_for_old);
+          _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
+          if (_claimed_for_old != nullptr) {
+            _old_top = _claimed_for_old->top();
+            _old_alloc_end = _claimed_for_old->alloc_end();
+            _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+          } else {
+            _abandon_old_early_recycle_evacs = true;
+            return nullptr;
+          }
+        } else {
+          // We don't want to retire this _claimed_for_old because it still has lots of memory, but not enough
+          // to satisfy the current request.  Return nullptr to force conventional evacuation to free set reserves.
+          return nullptr;
+        }
+      }
+    } else {
+      const size_t min_fill  = ShenandoahHeap::min_fill_size();
+      // Leave sufficient fill-space following the previously allocated object.
+      _old_top += min_fill;
+      _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+      if (_old_next_conflict == _old_top) {
+        _old_top = _context->get_next_unmarked_addr_ignore_tams(_old_top, _old_alloc_end);
+        // We've already reserved sufficient fill space.  No need to additional padding here.
+        _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+      }
+      // _old_alloc_end is not changed.  Retry the allocation with updated _old_next_conflit.
+    }
+  }
+}
+
+inline void ShenandoahConcurrentEvacuateRegionObjectClosure::commit_allocate_in_old(HeapWord* addr, size_t size) {
+  if (addr == _old_top) {
+    _old_top += size;
+    if (_old_top > _old_next_conflict) {
+      _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+    }
+  }
+  // Else, the object was not allocated in early-recycled memory so no commit necessary.
+}
+
+HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_in_survivor(size_t size) {
+  while (true) {
+    if (_survivor_top < _survivor_next_conflict) {
+      if (_survivor_top + size < _survivor_alloc_end) {
+        return _survivor_top;
+      } else {
+        if (_survivor_top + PLAB::min_size() > _survivor_alloc_end) {
+          // Retire this region
+          _claimed_for_survivors->set_top(_survivor_top);
+          ShenandoahFreeSet* free_set = _heap->free_set();
+          free_set->gc_worker_retire_early_recycle_region(_claimed_for_survivors);
+          _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
+          if (_claimed_for_survivors != nullptr) {
+            _survivor_top = _claimed_for_survivors->top();
+            _survivor_alloc_end = _claimed_for_survivors->alloc_end();
+            _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+          } else {
+            _abandon_survivor_early_recycle_evacs = true;
+            return nullptr;
+          }
+        } else {
+          // We don't want to retire this _claimed_for_survivor because it still has lots of memory, but not enough
+          // to satisfy the current request.  Return nullptr to force conventional evacuation to free set reserves.
+          return nullptr;
+        }
+      }
+    } else {
+      const size_t min_fill  = ShenandoahHeap::min_fill_size();
+      // Leave sufficient fill-space following the previously allocated object.
+      _survivor_top += min_fill;
+      _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+      if (_survivor_next_conflict == _survivor_top) {
+        _survivor_top = _context->get_next_unmarked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+        // We've already reserved sufficient fill space.  No need to additional padding here.
+        _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+      }
+      // _survivor_alloc_end is not changed.  Retry the allocation with updated _survivor_next_conflit.
+    }
+  }
+}
+
+inline void ShenandoahConcurrentEvacuateRegionObjectClosure::commit_allocate_in_survivor(HeapWord* addr, size_t size) {
+  if (addr == _survivor_top) {
+    _survivor_top += size;
+    if (_survivor_top > _survivor_next_conflict) {
+      _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+    }
+  }
+  // Else, the object was not allocated in early-recycled memory so no commit necessary.
+}
+
 inline void ShenandoahConcurrentEvacuateRegionObjectClosure::do_object(oop p) {
   shenandoah_assert_marked(nullptr, p);
   _num_forwardings++;
+  oop fwd = nullptr;
   if (!p->is_forwarded()) {
-    oop fwd = _heap->evacuate_object(p, _thread);
-    //log_info(gc)("evacuated object: " PTR_FORMAT ", to: " PTR_FORMAT, p2i(p), p2i(fwd));
+    size_t size = ShenandoahForwarding::size(p);
+    bool is_old_alloc = false;
+    if (_mode_is_generational) {
+      if (_all_evac_to_old) {
+        is_old_alloc = true;
+        if (!_abandon_old_early_recycle_evacs) {
+          fwd = cast_to_oop(prepare_to_allocate_in_old(size));
+        }
+        // else, leave fwd as nullptr; this causes us to do traditional free-set reserve evacuations
+      } else {
+        ShenandoahGenerationalHeap* gen_heap = (ShenandoahGenerationalHeap*) _heap;
+        markWord mark = p->mark();
+        if (gen_heap->age_census()->is_tenurable(_source_region_age + mark.age())) {
+          is_old_alloc = true;
+          if (!_abandon_old_early_recycle_evacs) {
+            fwd = cast_to_oop(prepare_to_allocate_in_old(size));
+          }
+        } else {
+          if (!_abandon_survivor_early_recycle_evacs) {
+            fwd = cast_to_oop(prepare_to_allocate_in_survivor(size));
+          }
+        }
+      }
+    } else {
+      if (!_abandon_survivor_early_recycle_evacs) {
+        fwd = cast_to_oop(prepare_to_allocate_in_survivor(size));
+      }
+    }
+
+    // TODO: we need to borrow code for ShenandoahOOMDuringEvacALot from try_evacuate_object()
+
+    if (fwd != nullptr) {
+        // Copy the object:
+      Copy::aligned_disjoint_words(cast_from_oop<HeapWord*>(p), cast_from_oop<HeapWord*>(fwd), size);
+      oop copy_val = fwd;
+
+      // Relativize stack chunks before publishing the copy. After the forwarding CAS,
+      // mutators can see the copy and thaw it via the fast path if flags == 0. We must
+      // relativize derived pointers and set gc_mode before that happens. Skip if the
+      // copy's mark word is already a forwarding pointer (another thread won the race
+      // and overwrote the original's header before we copied it).
+      if (!ShenandoahForwarding::is_forwarded(copy_val)) {
+        ContinuationGCSupport::relativize_stack_chunk(copy_val);
+      }
+
+      // Try to install the new forwarding pointer.
+      oop winner = ShenandoahForwarding::try_update_forwardee(p, copy_val);
+      if (winner == copy_val) {
+        // Successfully evacuated. Our copy is now the public one!
+        shenandoah_assert_correct(nullptr, copy_val);
+        if (ShenandoahEvacTracking) {
+          // This is a DIAGNOSTIC feature that is normally disabled. Take a performance hit if this is enabled.
+          const ShenandoahHeapRegion* source_region = _heap->heap_region_containing(cast_from_oop<HeapWord*>(p));
+          const ShenandoahAffiliation region_affiliation = source_region->affiliation();
+          const ShenandoahAffiliation target_gen = (is_old_alloc)? OLD_GENERATION: YOUNG_GENERATION;
+          _heap->evac_tracker()->end_evacuation(_thread, size * HeapWordSize, region_affiliation, target_gen);
+        }
+        // Advance top
+        if (is_old_alloc) {
+          commit_allocate_in_old(cast_from_oop<HeapWord*>(copy_val), size);
+        } else {
+          commit_allocate_in_survivor(cast_from_oop<HeapWord*>(copy_val), size);
+        }
+      }
+      // Else, someone else's copy is the winner.  Abandon our copy and do not advance top.
+    } else {
+      // We failed to find early-recycled memory for copy so try conventional evacuation to free-set reserves.
+      oop fwd = _heap->evacuate_object(p, _thread);
+    }
   }
 
   if (ShenandoahCSetAllocationForwardingTable) {

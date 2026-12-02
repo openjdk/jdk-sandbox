@@ -1015,16 +1015,48 @@ private:
   Thread* const _thread;
   ShenandoahMarkingContext* const _context;
   HeapWord* _tams;
+
+  // claimed_for_survivors receives evacuations to young (generational) or to global (non-generational).
+  ShenandoahHeapRegion* _claimed_for_survivors;
+  // claimed_for_old receives evacuations to old
+  ShenandoahHeapRegion* _claimed_for_old;
+
+  // What is next allocatable memory in each of claimed early-recycle regions?
+  HeapWord* _survivor_top;
+  HeapWord* _old_top;
+
+  // What is the end of allocatable memory in each of claimed early-recycle regions?
+  HeapWord* _survivor_alloc_end;
+  HeapWord* _old_alloc_end;
+
+  // Where are the next known mark-word conflicts in each of the claimed early-recycle regions?
+  HeapWord* _survivor_next_conflict;
+  HeapWord* _old_next_conflict;
+
   size_t _num_forwardings;
+
+  unsigned char _source_region_age;
+  bool _mode_is_generational;
+  // True iff mode_is_generational and source region is old or source region is aged.
+  bool _all_evac_to_old;
+  bool _abandon_old_early_recycle_evacs;
+  // If we exhaust early-recycle regions during evacuation of the current region, use free-set reserves for the remaining
+  // evacuations from the current region.  Refresh this state variable at start of next region to be evacuated.
+  bool _abandon_survivor_early_recycle_evacs;
+
 public:
   ShenandoahConcurrentEvacuateRegionObjectClosure(ShenandoahHeap* heap);
   ~ShenandoahConcurrentEvacuateRegionObjectClosure();
 
   void set_region(ShenandoahHeapRegion* r);
-  void finish_region(ShenandoahHeapRegion* r);
+  inline HeapWord* prepare_to_allocate_in_old(size_t size);
+  inline HeapWord* prepare_to_allocate_in_survivor(size_t size);
+  inline void commit_allocate_in_old(HeapWord* allocated_at, size_t size);
+  inline void commit_allocate_in_survivor(HeapWord* allocated_at, size_t size);
   inline void do_object(oop p) final;
-
-  size_t num_forwardings() const {
+  void finish_region(ShenandoahHeapRegion* r);
+  void cancel_evacuations();
+  inline size_t num_forwardings() const {
     return _num_forwardings;
   }
 };

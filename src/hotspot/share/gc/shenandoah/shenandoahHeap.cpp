@@ -55,6 +55,7 @@
 #include "gc/shenandoah/shenandoahFreeSet.hpp"
 #include "gc/shenandoah/shenandoahGenerationalEvacuationTask.hpp"
 #include "gc/shenandoah/shenandoahGenerationalHeap.hpp"
+#include "gc/shenandoah/shenandoahGenerationalHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahGlobalGeneration.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.inline.hpp"
@@ -3421,15 +3422,82 @@ void ShenandoahConcurrentEvacuateEarlyRecycleRegionObjectClosure::do_object(oop 
 }
 
 ShenandoahConcurrentEvacuateRegionObjectClosure::ShenandoahConcurrentEvacuateRegionObjectClosure(ShenandoahHeap* heap) :
-    _heap(heap), _thread(Thread::current()), _context(heap->marking_context()) {
+    _heap(heap), _thread(Thread::current()), _context(heap->marking_context()), _tams(nullptr),
+    _claimed_for_survivors(nullptr), _claimed_for_old(nullptr), _survivor_top(nullptr), _old_top(nullptr),
+    _survivor_alloc_end(nullptr), _old_alloc_end(nullptr), _survivor_next_conflict(nullptr), _old_next_conflict(nullptr),
+    _num_forwardings(0), _source_region_age(0), _mode_is_generational(heap->mode()->is_generational()),
+    _all_evac_to_old(false), _abandon_old_early_recycle_evacs(true), _abandon_survivor_early_recycle_evacs(true) {
 }
 
 ShenandoahConcurrentEvacuateRegionObjectClosure::~ShenandoahConcurrentEvacuateRegionObjectClosure() {
 }
 
 void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapRegion* region) {
+  ShenandoahFreeSet* free_set = _heap->free_set();
   _tams = _context->top_at_mark_start(region);
   _num_forwardings = 0;
+  if (_mode_is_generational) {
+    if (region->is_old() || ((ShenandoahGenerationalHeap*) _heap)->is_tenurable(region)) {
+      _all_evac_to_old = true;
+      if (_claimed_for_survivors != nullptr) {
+        _claimed_for_survivors->set_top(_survivor_top);
+        free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
+        _claimed_for_survivors = nullptr;
+      }
+      if (_claimed_for_old == nullptr) {
+        _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
+        if (_claimed_for_old != nullptr) {
+          _old_top = _claimed_for_old->top();
+          _old_alloc_end = _claimed_for_old->alloc_end();
+          _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+        }
+      }
+    } else {
+      _all_evac_to_old = false;
+      _source_region_age = region->age();
+      if (_claimed_for_survivors == nullptr) {
+        _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
+        if (_claimed_for_survivors != nullptr) {
+          _survivor_top = _claimed_for_survivors->top();
+          _survivor_alloc_end = _claimed_for_survivors->alloc_end();
+          _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+        }
+      }
+      if (_claimed_for_old == nullptr) {
+        _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
+        if (_claimed_for_old != nullptr) {
+          _old_top = _claimed_for_old->top();
+          _old_alloc_end = _claimed_for_old->alloc_end();
+          _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+        }
+      }
+    }
+    _abandon_old_early_recycle_evacs = (_claimed_for_old == nullptr);
+  } else {
+    if (_claimed_for_survivors == nullptr) {
+      _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
+      if (_claimed_for_survivors != nullptr) {
+        _survivor_top = _claimed_for_survivors->top();
+        _survivor_alloc_end = _claimed_for_survivors->alloc_end();
+        _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+      }
+    }
+  }
+  _abandon_survivor_early_recycle_evacs = (_claimed_for_survivors == nullptr);
+}
+
+void ShenandoahConcurrentEvacuateRegionObjectClosure::cancel_evacuations() {
+  ShenandoahFreeSet* free_set = _heap->free_set();
+  if (_claimed_for_survivors != nullptr) {
+    _claimed_for_survivors->set_top(_survivor_top);
+    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
+    _claimed_for_survivors = nullptr;
+  }
+  if (_mode_is_generational && (_claimed_for_old != nullptr)) {
+    _claimed_for_old->set_top(_old_top);
+    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_old);
+    _claimed_for_old = nullptr;
+  }
 }
 
 void ShenandoahConcurrentEvacuateRegionObjectClosure::finish_region(ShenandoahHeapRegion* region) {
@@ -3855,7 +3923,7 @@ void ShenandoahEvacuationTask::evacuate_regions(uint worker_id) {
       break;
     }
   } // This ends the "while (true)" loop.
-
+  cl.cancel_evacuations();
 #ifdef KELVIN_DEBUG
   log_info(gc)("worker %u is done evacuating, now we're going to promote_regions()", worker_id);
 #endif

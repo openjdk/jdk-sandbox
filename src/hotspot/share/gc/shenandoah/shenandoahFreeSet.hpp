@@ -961,7 +961,7 @@ public:
     // for consolidated forward table.
     size_t start_index = _first_unclaimed_young_fwt.load_relaxed();
     size_t upper_bound = _upper_bound_on_unclaimed_young_fwt.load_relaxed();
-    for (size_t i = start_index; i < start_index; i++) {
+    for (size_t i = start_index; i < upper_bound; i++) {
       ShenandoahHeapRegion* r = get_tlab_region(i);
       if (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Published_FWT) {
         if (!r->is_affiliated()) {
@@ -994,10 +994,10 @@ public:
     return nullptr;
   }
 
-  ShenandoahHeapRegion* gc_worker_claim_early_recycle_young_region() {
+  ShenandoahHeapRegion* gc_worker_claim_early_recycle_survivor_region() {
     size_t start_index = _first_unclaimed_young_fwt.load_relaxed();
     size_t upper_bound = _upper_bound_on_unclaimed_young_fwt.load_relaxed();
-    for (size_t i = start_index; i < start_index; i++) {
+    for (size_t i = start_index; i < upper_bound; i++) {
       ShenandoahHeapRegion* r = get_tlab_region(i);
       if (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Published_FWT) {
         if (!r->is_old()) {
@@ -1022,8 +1022,8 @@ public:
                   adjust_upper_bound_on_unclaimed_old(i + 1);
                 }
               }
+              return r;
             }
-            return r;
           } // else, we failed to claim the region
         } // else, this region is old so we can't use it as a young region.
       } // else, this region is not Published (maybe already claimed, maybe not yet Prepared, maybe Publishing)
