@@ -1570,7 +1570,7 @@ void ShenandoahHeap::trash_cset_regions() {
       bool has_live_objects = (r->top() != r->bottom());
       if (has_live_objects) {
         r->make_regular_from_cset();
-        marking_context()->clear_bitmap(r);
+        r->set_needs_bitmap_reset();
       } else if (free_set()->membership(r->index()) == ShenandoahFreeSetPartitionId::NotFree) {
         r->make_trash();
       } else {
