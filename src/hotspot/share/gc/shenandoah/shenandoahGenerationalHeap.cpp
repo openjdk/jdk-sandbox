@@ -239,31 +239,58 @@ void ShenandoahGenerationalHeap::plan_early_reuse() {
   QuickSort::sort(estimates, n, compare_by_reuse_estimate);
 
   size_t back_fill = 0;
+  size_t reuse_cut = n;
   for (size_t i = 0; i < n; i++) {
     size_t const potential = estimates[i]._volume;
     // We'll need at least 1 extra region because of the fragmentation
     if (back_fill >= short_fall + potential) {
+      reuse_cut = i;
       break;
     }
-    cset->set_planned_for_reuse(estimates[i]._region);
     back_fill += potential;
+  }
+  for (size_t i = 0; i < reuse_cut; i++) {
+    cset->set_planned_for_reuse(estimates[i]._region);
   }
 }
 
 void ShenandoahGenerationalHeap::evacuate_collection_set(ShenandoahGeneration* generation, bool concurrent) {
   ShenandoahRegionIterator regions;
-  ShenandoahGenerationalEvacuationTask task(this, generation, &regions, concurrent, false /* only promote regions */);
-  workers()->run_task(&task);
-  // Single post-evacuation rendezvous; see ShenandoahHeap::evacuate_collection_set.
-  if (concurrent && ShenandoahCSetReuse) {
-    rendezvous_threads("Switch to Forward Table");
-    collection_set()->switch_to_reuse_forwarding();
+  const bool staged = ShenandoahCSetReuse && ShenandoahStagedEvac;
+  if (staged && concurrent) {
+    using Stage = ShenandoahGenerationalEvacuationTask::Stage;
+    {
+      ShenandoahGenerationalEvacuationTask task(this, generation, &regions, concurrent, Stage::EvacuateReuse);
+      workers()->run_task(&task);
+    }
+    if (!cancelled_gc()) {
+      regions.reset();
+      ShenandoahGenerationalEvacuationTask build_task(this, generation, &regions, concurrent, Stage::BuildTables);
+      workers()->run_task(&build_task);
+      rendezvous_threads("Switch to Forward Table");
+      collection_set()->switch_to_reuse_forwarding();
+      {
+        ShenandoahHeapLocker locker(lock());
+        free_set()->recycle_collection_set();
+      }
+      regions.reset();
+      ShenandoahGenerationalEvacuationTask rest(this, generation, &regions, concurrent, Stage::EvacuateRest);
+      workers()->run_task(&rest);
+    }
+  } else {
+    ShenandoahGenerationalEvacuationTask task(this, generation, &regions, concurrent);
+    workers()->run_task(&task);
+    if (concurrent && ShenandoahCSetReuse) {
+      rendezvous_threads("Switch to Forward Table");
+      collection_set()->switch_to_reuse_forwarding();
+    }
   }
 }
 
 void ShenandoahGenerationalHeap::promote_regions_in_place(ShenandoahGeneration* generation, bool concurrent) {
   ShenandoahRegionIterator regions;
-  ShenandoahGenerationalEvacuationTask task(this, generation, &regions, concurrent, true /* only promote regions */);
+  ShenandoahGenerationalEvacuationTask task(this, generation, &regions, concurrent,
+                                            ShenandoahGenerationalEvacuationTask::Stage::PromoteOnly);
   workers()->run_task(&task);
 }
 

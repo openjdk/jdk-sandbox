@@ -76,15 +76,27 @@ public:
 ShenandoahGenerationalEvacuationTask::ShenandoahGenerationalEvacuationTask(ShenandoahGenerationalHeap* heap,
                                                                            ShenandoahGeneration* generation,
                                                                            ShenandoahRegionIterator* iterator,
-                                                                           bool concurrent, bool only_promote_regions) :
+                                                                           bool concurrent, Stage stage) :
   WorkerTask("Shenandoah Evacuation"),
   _heap(heap),
   _generation(generation),
   _regions(iterator),
   _concurrent(concurrent),
-  _only_promote_regions(only_promote_regions)
+  _stage(stage)
 {
   shenandoah_assert_generational();
+}
+
+bool ShenandoahGenerationalEvacuationTask::process_in_this_stage(ShenandoahHeapRegion* r) const {
+  ShenandoahCollectionSet* const cset = _heap->collection_set();
+  const bool will_reuse = cset->is_reuse_eligible(r) &&
+                          (!ShenandoahForwardingTableShortfallCutoff || cset->is_planned_for_reuse(r));
+  switch (_stage) {
+    case Stage::EvacuateReuse: return will_reuse;
+    case Stage::BuildTables:   return will_reuse;
+    case Stage::EvacuateRest:  return !will_reuse;
+    default:                   return true;
+  }
 }
 
 void ShenandoahGenerationalEvacuationTask::work(uint worker_id) {
@@ -93,7 +105,7 @@ void ShenandoahGenerationalEvacuationTask::work(uint worker_id) {
     ShenandoahConcurrentWorkerSession worker_session(worker_id);
     // Join the suspendible thread set only for the promote-only path
     // to avoid double-joining.
-    SuspendibleThreadSetJoiner stsj(_only_promote_regions);
+    SuspendibleThreadSetJoiner stsj(_stage == Stage::PromoteOnly);
     do_work();
   } else {
     ShenandoahWorkerTimingsTracker timer(ShenandoahPhaseTimings::degen_gc_evac, ShenandoahPhaseTimings::Work, worker_id, true);
@@ -103,7 +115,7 @@ void ShenandoahGenerationalEvacuationTask::work(uint worker_id) {
 }
 
 void ShenandoahGenerationalEvacuationTask::do_work() {
-  if (_only_promote_regions) {
+  if (_stage == Stage::PromoteOnly) {
     assert(_heap->collection_set()->is_empty(), "Should not have a collection set here");
     promote_regions();
   } else {
@@ -142,6 +154,7 @@ void ShenandoahGenerationalEvacuationTask::evacuate_and_promote_regions() {
   LogTarget(Debug, gc) lt;
   ShenandoahConcurrentEvacuator cl(_heap);
   ShenandoahInPlacePromoter promoter(_heap);
+  ShenandoahMarkingContext* const ctx = _heap->marking_context();
   ShenandoahHeapRegion* r;
 
   while ((r = _regions->next()) != nullptr) {
@@ -151,9 +164,20 @@ void ShenandoahGenerationalEvacuationTask::evacuate_and_promote_regions() {
     }
 
     if (r->is_cset()) {
-      assert(r->has_live(), "Region %zu should have been reclaimed early", r->index());
       if (_heap->collection_set()->is_reusable(r)) {
         // Already evacuated (degenerated GC resumes here).
+        continue;
+      }
+      if (!process_in_this_stage(r)) {
+        continue;
+      }
+      assert(r->has_live(), "Region %zu should have been reclaimed early", r->index());
+      if (_stage == Stage::BuildTables) {
+        size_t const num_forwardings = ctx->count_mark_bit_conflicts<1>(r->bottom(), r->top());
+        _heap->finish_region_evacuation(r, num_forwardings, _concurrent);
+        if (_heap->cancelled_gc()) {
+          break;
+        }
         continue;
       }
       size_t num_forwardings;
@@ -169,8 +193,10 @@ void ShenandoahGenerationalEvacuationTask::evacuate_and_promote_regions() {
       }
       // Build the forwarding table outside the stsj scope, after the
       // region's objects have been evacuated.
-      _heap->finish_region_evacuation(r, num_forwardings, _concurrent);
-    } else {
+      if (_stage == Stage::All) {
+        _heap->finish_region_evacuation(r, num_forwardings, _concurrent);
+      }
+    } else if (_stage == Stage::All || _stage == Stage::EvacuateRest) {
       SuspendibleThreadSetJoiner stsj(_concurrent);
       promoter.maybe_promote_region(r);
       if (_heap->check_cancelled_gc_and_yield(_concurrent)) {

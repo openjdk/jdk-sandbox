@@ -449,6 +449,10 @@
           "For reused cset regions, build address-based forwarding tables; "\
           "disable to keep mark-word forwarding and reuse the whole body.") \
                                                                             \
+  product(bool, ShenandoahStagedEvac, true, DIAGNOSTIC,                     \
+          "Stage cset evacuation (evacuate reuse candidates, build their "  \
+          "forwarding tables, then evacuate the rest).")                    \
+                                                                            \
   product(bool, ShenandoahForwardingTableShortfallCutoff, true, DIAGNOSTIC, \
           "Target the estimated mutator shortfall when early-recycling "    \
           "FWT cset regions; disable to early-recycle all eligible.")        \

@@ -35,18 +35,23 @@ class ShenandoahRegionIterator;
 // Unlike ShenandoahEvacuationTask, this iterates over all regions rather than just the collection set.
 // This is needed in order to promote humongous start regions if age() >= tenure threshold.
 class ShenandoahGenerationalEvacuationTask : public WorkerTask {
+public:
+  enum class Stage { All, PromoteOnly, EvacuateReuse, BuildTables, EvacuateRest };
+
 private:
   ShenandoahGenerationalHeap* const _heap;
   ShenandoahGeneration* const _generation;
   ShenandoahRegionIterator* _regions;
   bool _concurrent;
-  bool _only_promote_regions;
+  Stage _stage;
+
+  bool process_in_this_stage(ShenandoahHeapRegion* r) const;
 
 public:
   ShenandoahGenerationalEvacuationTask(ShenandoahGenerationalHeap* sh,
                                        ShenandoahGeneration* generation,
                                        ShenandoahRegionIterator* iterator,
-                                       bool concurrent, bool only_promote_regions);
+                                       bool concurrent, Stage stage = Stage::All);
   void work(uint worker_id) override;
 private:
   void do_work();
