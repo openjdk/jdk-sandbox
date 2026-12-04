@@ -356,6 +356,9 @@ void ShenandoahHeapRegion::teardown_reuse_state() {
   if (ZapUnusedHeapArea) {
     SpaceMangler::mangle_region(MemRegion(alloc_end(), end()));
   }
+  if (was_early_recycled()) {
+    set_needs_bitmap_reset();
+  }
   _u._fwd_table.reset();
   _early_recycled = false;
 }
