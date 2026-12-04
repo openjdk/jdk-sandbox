@@ -324,7 +324,7 @@ private:
                "Should not have references to collection set");
         break;
       case ShenandoahVerifier::_verify_cset_forwarded:
-        if (_heap->in_collection_set(obj)) {
+        if (_heap->in_collection_set(obj) && !_heap->heap_region_containing(obj)->was_early_recycled()) {
           check(ShenandoahAsserts::_safe_all, obj, (obj != fwd),
                  "Object in collection set, should have forwardee");
         }
@@ -1217,6 +1217,9 @@ void ShenandoahVerifier::verify_no_fwt_sentinel_refs() {
       if (_cset->use_forward_table(obj)) {
         ShenandoahMarkingContext* ctx = _heap->marking_context();
         ShenandoahHeapRegion* region = _heap->heap_region_containing(obj);
+        if (region->was_early_recycled()) {
+          return;
+        }
         oop forwardee = ShenandoahEarlyRecycleInfo<true>::use_compact()
             ? region->forwardee_compact(obj)
             : region->forwardee_wide(obj);

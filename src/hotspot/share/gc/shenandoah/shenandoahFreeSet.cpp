@@ -1119,8 +1119,8 @@ void ShenandoahRegionPartitions::assert_bounds() {
     switch (partition) {
       case ShenandoahFreeSetPartitionId::NotFree:
       {
-        assert(alloc_capacity != _region_size_bytes, "Should not be retired if empty");
         ShenandoahHeapRegion* r = ShenandoahHeap::heap()->get_region(i);
+        assert(r->is_cset() || alloc_capacity != _region_size_bytes, "Should not be retired if empty");
         if (r->is_humongous()) {
           // A humongous NotFree region is never early recycled.  If the humongous region had become unreachable, it would
           // have been reclaimed as immediate garbage.
@@ -2610,6 +2610,9 @@ bool ShenandoahFreeSet::recycle_cset_region_before_update(ShenandoahHeapRegion* 
 
 void ShenandoahFreeSet::recycle_collection_set() {
   shenandoah_assert_heaplocked();
+  if (_allocating_from_early_recycled_regions) {
+    return;
+  }
   size_t recycled_regions = 0;
   size_t recycled_bytes = 0;
   size_t young_recycled_regions = 0;
@@ -2634,6 +2637,15 @@ void ShenandoahFreeSet::recycle_collection_set() {
 
   if (recycled_regions > 0) {
     _allocating_from_early_recycled_regions = true;
+    recompute_total_used</* UsedByMutatorChanged */ true,
+                         /* UsedByCollectorChanged */ true,
+                         /* UsedByOldCollectorChanged */ true>();
+    recompute_total_affiliated</* MutatorEmptiesChanged */ true, /* CollectorEmptiesChanged */ true,
+                               /* OldCollectorEmptiesChanged */ true, /* MutatorSizeChanged */ true,
+                               /* CollectorSizeChanged */ true, /* OldCollectorSizeChanged */ true,
+                               /* AffiliatedChangesAreYoungNeutral */ false,
+                               /* AffiliatedChangesAreGlobalNeutral */ false,
+                               /* UnaffiliatedChangesAreYoungNeutral */ false>();
   }
 
   log_info(gc)("Recycled %zu FWT cset regions (below-FWT space),"
