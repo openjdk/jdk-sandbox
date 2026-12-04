@@ -25,12 +25,14 @@
 #include "gc/shenandoah/shenandoahAsserts.hpp"
 #include "gc/shenandoah/shenandoahBarrierSet.inline.hpp"
 #include "gc/shenandoah/shenandoahCollectionSet.hpp"
+#include "gc/shenandoah/shenandoahCollectionSet.inline.hpp"
 #include "gc/shenandoah/shenandoahForwarding.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegionSet.inline.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "gc/shenandoah/shenandoahUtils.hpp"
 #include "memory/resourceArea.hpp"
+#include "oops/compressedKlass.inline.hpp"
 #include "oops/oop.inline.hpp"
 #include "runtime/orderAccess.hpp"
 #include "runtime/os.hpp"
@@ -302,26 +304,10 @@ void ShenandoahAsserts::assert_correct(void* interior_loc, oop obj, const char* 
 
   const Klass* obj_klass = nullptr;
   narrowKlass nk = 0;
-  if (heap->collection_set()->use_forward_table(obj)) {
-    if (!extract_klass_safely(fwd, nk, obj_klass)) {
-      print_failure(_safe_oop, obj, interior_loc, nullptr, "Shenandoah assert_correct failed",
-                    "Object klass pointer invalid",
-                    file,line);
-    }
-  } else {
-#ifdef ASSERT
-    ShenandoahHeapRegion* r = heap->heap_region_containing(obj);
-    HeapWord* bottom = r->bottom();
-    HeapWord* top = r->top();
-    assert(!heap->collection_set()->use_forward_table(obj) || (bottom == top),
-           "Expect no race on this condition for obj " PTR_FORMAT " in region %zu with bottom " PTR_FORMAT " and top " PTR_FORMAT,
-           p2i(obj), r->index(), p2i(bottom), p2i(top));
-#endif
-    if (!extract_klass_safely(obj, nk, obj_klass)) {
-      print_failure(_safe_oop, obj, interior_loc, nullptr, "Shenandoah assert_correct failed",
-                    "Object klass pointer invalid",
-                    file,line);
-    }
+  if (!extract_klass_safely(fwd, nk, obj_klass)) {
+    print_failure(_safe_oop, obj, interior_loc, nullptr, "Shenandoah assert_correct failed",
+                  "Object klass pointer invalid",
+                  file,line);
   }
 
   if (obj_klass == nullptr) {
@@ -334,12 +320,6 @@ void ShenandoahAsserts::assert_correct(void* interior_loc, oop obj, const char* 
     print_failure(_safe_oop, obj, interior_loc, nullptr, "Shenandoah assert_correct failed",
                   "Object klass pointer must go to metaspace",
                   file,line);
-  }
-
-  if (!UseCompactObjectHeaders && obj_klass != fwd->klass_or_null()) {
-    print_failure(_safe_oop, obj, interior_loc, nullptr, "Shenandoah assert_correct failed",
-                  "Forwardee klass disagrees with object class",
-                  file, line);
   }
 
   // Do additional checks for special objects: their fields can hold metadata as well.
@@ -495,22 +475,7 @@ bool ShenandoahAsserts::is_newly_allocated_in_early_recycled_region(oop obj) {
 }
 
 void ShenandoahAsserts::assert_in_cset(void* interior_loc, oop obj, const char* file, int line) {
-  //assert_correct(interior_loc, obj, file, line);
-
-  ShenandoahHeap* heap = ShenandoahHeap::heap();
-  if (!heap->in_collection_set(obj)) {
-    print_failure(_safe_all, obj, interior_loc, nullptr, "Shenandoah assert_in_cset failed",
-                  "Object should be in collection set",
-                  file, line);
-  } else if (is_newly_allocated_in_early_recycled_region(obj)) {
-    print_failure(_safe_all, obj, interior_loc, nullptr, "Shenandoah assert_in_cset failed",
-                  "Object should be in collection set",
-                  file, line);
-  }
-}
-
-void ShenandoahAsserts::assert_in_cset_region(void* interior_loc, oop obj, const char* file, int line) {
-  //assert_correct(interior_loc, obj, file, line);
+  assert_correct(interior_loc, obj, file, line);
 
   ShenandoahHeap* heap = ShenandoahHeap::heap();
   if (!heap->in_collection_set(obj)) {
@@ -656,30 +621,26 @@ bool ShenandoahAsserts::extract_klass_safely(oop obj, narrowKlass& nk, const Kla
   }
   if (ShenandoahHeap::heap()->collection_set()->use_forward_table(obj)) {
     obj = ShenandoahBarrierSet::resolve_forwarded_not_null(obj);
-  }
-  k = ShenandoahForwarding::klass(obj);
-  /*
-  if (UseCompressedClassPointers) {
-    if (UseCompactObjectHeaders) { // look in forwardee
-      markWord mark = obj->mark();
-      if (mark.is_marked()) {
-        oop fwd = cast_to_oop(mark.clear_lock_bits().to_pointer());
-        if (!os::is_readable_pointer(fwd)) {
-          return false;
-        }
-        mark = fwd->mark();
-      }
-      nk = mark.narrow_klass();
-    } else {
-      nk = obj->narrow_klass();
-    }
-    if (!CompressedKlassPointers::is_valid_narrow_klass_id(nk)) {
+    if (!os::is_readable_pointer(obj)) {
       return false;
     }
-    k = CompressedKlassPointers::decode_not_null_without_asserts(nk);
-  } else {
-    k = obj->klass();
   }
-  */
+  if (UseCompactObjectHeaders) {
+    markWord mark = obj->mark();
+    if (mark.is_marked()) {
+      oop fwd = cast_to_oop(mark.clear_lock_bits().to_pointer());
+      if (!os::is_readable_pointer(fwd)) {
+        return false;
+      }
+      mark = fwd->mark();
+    }
+    nk = mark.narrow_klass();
+  } else {
+    nk = obj->narrow_klass();
+  }
+  if (!CompressedKlassPointers::is_valid_narrow_klass_id(nk)) {
+    return false;
+  }
+  k = CompressedKlassPointers::decode_not_null_without_asserts(nk);
   return k != nullptr;
 }

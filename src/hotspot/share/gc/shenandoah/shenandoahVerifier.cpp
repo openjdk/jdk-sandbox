@@ -396,10 +396,12 @@ public:
 class ShenandoahCalculateRegionStatsClosure : public ShenandoahHeapRegionClosure {
 private:
   size_t _used, _committed, _garbage, _regions, _humongous_waste, _trashed_regions, _trashed_used;
+  size_t _early_recycled_regions;
   size_t _region_size_bytes, _min_free_size;
 public:
   ShenandoahCalculateRegionStatsClosure() :
-     _used(0), _committed(0), _garbage(0), _regions(0), _humongous_waste(0), _trashed_regions(0), _trashed_used(0)
+     _used(0), _committed(0), _garbage(0), _regions(0), _humongous_waste(0), _trashed_regions(0), _trashed_used(0),
+     _early_recycled_regions(0)
   {
     _region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
     // Retired regions are not necessarily filled, though their remnant memory is considered used.
@@ -407,6 +409,12 @@ public:
   };
 
   void heap_region_do(ShenandoahHeapRegion* r) override {
+    if (r->was_early_recycled()) {
+      _early_recycled_regions++;
+      _committed += r->is_committed() ? _region_size_bytes : 0;
+      _regions++;
+      return;
+    }
     if (r->is_cset() || r->is_trash()) {
       // Count the entire cset or trashed (formerly cset) region as used
       // Note: Immediate garbage trash regions were never in the cset.
@@ -447,6 +455,7 @@ public:
   size_t garbage() const { return _garbage; }
   size_t regions() const { return _regions; }
   size_t trashed_regions() const { return _trashed_regions; }
+  size_t early_recycled_regions() const { return _early_recycled_regions; }
   size_t waste() const { return _humongous_waste; }
 
   // span is the total memory affiliated with these stats (some of which is in use and other is available)
@@ -502,7 +511,7 @@ class ShenandoahGenerationStatsClosure : public ShenandoahHeapRegionClosure {
               "%s: generation (%s) used size must be consistent: generation-used: " PROPERFMT ", regions-used: " PROPERFMT,
               label, generation->name(), PROPERFMTARGS(generation_used), PROPERFMTARGS(stats_used));
 
-    size_t stats_regions = adjust_for_trash? stats.regions() - stats.trashed_regions(): stats.regions();
+    size_t stats_regions = adjust_for_trash? stats.regions() - stats.trashed_regions() - stats.early_recycled_regions(): stats.regions();
     guarantee(stats_regions == generation_used_regions,
               "%s: generation (%s) used regions (%zu) must equal regions that are in use (%zu)%s",
               label, generation->name(), generation->used_regions(), stats_regions,

@@ -72,8 +72,6 @@ public:
   // Assert that marking is complete for the generation where this obj resides
   static void assert_mark_complete(HeapWord* obj, const char* file, int line);
   static void assert_in_cset(void* interior_loc, oop obj, const char* file, int line);
-  // verify that obj resides in a region that self-identifies as cset, even though object may be newly allocated
-  static void assert_in_cset_region(void* interior_loc, oop obj, const char* file, int line);
   static void assert_not_in_cset(void* interior_loc, oop obj, const char* file, int line);
   static void assert_not_in_cset_loc(void* interior_loc, const char* file, int line);
 
@@ -154,8 +152,6 @@ public:
   if (!(exception)) ShenandoahAsserts::assert_in_cset(interior_loc, obj, __FILE__, __LINE__)
 #define shenandoah_assert_in_cset(interior_loc, obj) \
                     ShenandoahAsserts::assert_in_cset(interior_loc, obj, __FILE__, __LINE__)
-#define shenandoah_assert_in_cset_region(interior_loc, obj) \
-                    ShenandoahAsserts::assert_in_cset_region(interior_loc, obj, __FILE__, __LINE__)
 
 #define shenandoah_assert_not_in_cset_if(interior_loc, obj, condition) \
   if (condition)    ShenandoahAsserts::assert_not_in_cset(interior_loc, obj, __FILE__, __LINE__)
@@ -243,7 +239,6 @@ public:
 #define shenandoah_assert_in_cset_if(interior_loc, obj, condition)
 #define shenandoah_assert_in_cset_except(interior_loc, obj, exception)
 #define shenandoah_assert_in_cset(interior_loc, obj)
-#define shenandoah_assert_in_cset_region(interior_loc, obj)
 
 #define shenandoah_assert_not_in_cset_if(interior_loc, obj, condition)
 #define shenandoah_assert_not_in_cset_except(interior_loc, obj, exception)
