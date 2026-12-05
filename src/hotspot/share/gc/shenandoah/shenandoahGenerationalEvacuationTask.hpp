@@ -45,7 +45,7 @@ private:
   bool _concurrent;
   Stage _stage;
 
-  bool process_in_this_stage(ShenandoahHeapRegion* r) const;
+  bool process_in_this_stage(const ShenandoahHeapRegion* r) const;
 
 public:
   ShenandoahGenerationalEvacuationTask(ShenandoahGenerationalHeap* sh,

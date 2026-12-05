@@ -58,7 +58,7 @@ class ShenandoahCSetMap {
 public:
   ShenandoahCSetMap() : _region_size_bytes_shift(0), _cset_map(nullptr), _biased_cset_map(nullptr) {}
 
-  inline CSetState cset_state(ShenandoahHeapRegion* region) const;
+  inline CSetState cset_state(const ShenandoahHeapRegion* region) const;
   inline CSetState cset_state(size_t region_idx)            const;
   inline CSetState cset_state(oop obj)                      const;
   inline CSetState cset_state(void* loc)                    const;
@@ -75,7 +75,7 @@ public:
 
   inline bool is_reusable(CSetState) const;
   inline bool is_midcycle(oop obj) const;
-  inline bool is_reusable(ShenandoahHeapRegion* r) const;
+  inline bool is_reusable(const ShenandoahHeapRegion* r) const;
 
 };
 

@@ -33,7 +33,7 @@
 inline CSetState ShenandoahCSetMap::cset_state(size_t region_idx) const {
   return _cset_map[region_idx];
 }
-inline CSetState ShenandoahCSetMap::cset_state(ShenandoahHeapRegion* region) const {
+inline CSetState ShenandoahCSetMap::cset_state(const ShenandoahHeapRegion* region) const {
   return cset_state(region->index());
 }
 
@@ -87,7 +87,7 @@ inline bool ShenandoahCSetMap::is_midcycle(oop obj) const {
   return is_reusable(cset_state(obj));
 }
 
-inline bool ShenandoahCSetMap::is_reusable(ShenandoahHeapRegion* region) const {
+inline bool ShenandoahCSetMap::is_reusable(const ShenandoahHeapRegion* region) const {
   return is_reusable(cset_state(region));
 }
 

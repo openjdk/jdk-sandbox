@@ -156,7 +156,7 @@ inline size_t ShenandoahHeapRegion::garbage_before_padded_for_promote() const {
 inline HeapWord* ShenandoahHeapRegion::get_update_watermark() const {
   HeapWord* watermark = _update_watermark.load_acquire();
   assert((bottom() <= watermark) &&
-         (ShenandoahHeap::heap()->collection_set()->is_reusable(const_cast<ShenandoahHeapRegion*>(this))
+         (ShenandoahHeap::heap()->collection_set()->is_reusable(this)
             ? (watermark <= alt_top())
             : (watermark <= top())), "within bounds");
   return watermark;
@@ -169,7 +169,10 @@ inline void ShenandoahHeapRegion::set_update_watermark(HeapWord* w) {
 
 // Fast version that avoids synchronization, only to be used at safepoints.
 inline void ShenandoahHeapRegion::set_update_watermark_at_safepoint(HeapWord* w) {
-  assert(bottom() <= w && w <= top(), "within bounds");
+  assert((bottom() <= w) &&
+         (ShenandoahHeap::heap()->collection_set()->is_reusable(this)
+            ? (w <= alt_top())
+            : (w <= top())), "within bounds");
   assert(SafepointSynchronize::is_at_safepoint(), "Should be at Shenandoah safepoint");
   _update_watermark.store_relaxed(w);
 }

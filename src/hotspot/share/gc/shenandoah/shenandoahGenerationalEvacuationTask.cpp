@@ -87,7 +87,7 @@ ShenandoahGenerationalEvacuationTask::ShenandoahGenerationalEvacuationTask(Shena
   shenandoah_assert_generational();
 }
 
-bool ShenandoahGenerationalEvacuationTask::process_in_this_stage(ShenandoahHeapRegion* r) const {
+bool ShenandoahGenerationalEvacuationTask::process_in_this_stage(const ShenandoahHeapRegion* r) const {
   ShenandoahCollectionSet* const cset = _heap->collection_set();
   const bool will_reuse = cset->is_reuse_eligible(r) &&
                           (!ShenandoahForwardingTableShortfallCutoff || cset->is_planned_for_reuse(r));

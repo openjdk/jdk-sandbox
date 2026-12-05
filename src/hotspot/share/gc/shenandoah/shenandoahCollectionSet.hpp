@@ -107,12 +107,12 @@ public:
   inline CSetState cset_state(oop obj) const;
 
   // Type filter
-  inline bool is_reuse_eligible(ShenandoahHeapRegion* r) const;
+  inline bool is_reuse_eligible(const ShenandoahHeapRegion* r) const;
   // Forwarding state
-  inline bool is_reusable(ShenandoahHeapRegion* r) const;
+  inline bool is_reusable(const ShenandoahHeapRegion* r) const;
 
-  inline bool is_planned_for_reuse(ShenandoahHeapRegion* r) const;
-  inline void set_planned_for_reuse(ShenandoahHeapRegion* r);
+  inline bool is_planned_for_reuse(const ShenandoahHeapRegion* r) const;
+  inline void set_planned_for_reuse(const ShenandoahHeapRegion* r);
 
   inline bool use_forward_table(oop obj) const;
   inline bool use_forward_table(ShenandoahHeapRegion* r) const;

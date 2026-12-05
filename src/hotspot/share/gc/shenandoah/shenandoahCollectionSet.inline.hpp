@@ -73,19 +73,19 @@ bool ShenandoahCollectionSet::is_midcycle(oop obj) const {
   return _cset_map.is_midcycle(obj);
 }
 
-bool ShenandoahCollectionSet::is_reusable(ShenandoahHeapRegion* r) const {
+bool ShenandoahCollectionSet::is_reusable(const ShenandoahHeapRegion* r) const {
   return _cset_map.is_reusable(r);
 }
 
-bool ShenandoahCollectionSet::is_reuse_eligible(ShenandoahHeapRegion* r) const {
+bool ShenandoahCollectionSet::is_reuse_eligible(const ShenandoahHeapRegion* r) const {
   return !r->is_old() && !r->is_pinned() && !r->was_promoted_in_place() && !r->has_self_forwards();
 }
 
-bool ShenandoahCollectionSet::is_planned_for_reuse(ShenandoahHeapRegion* r) const {
+bool ShenandoahCollectionSet::is_planned_for_reuse(const ShenandoahHeapRegion* r) const {
   return _planned_for_reuse.at(r->index());
 }
 
-void ShenandoahCollectionSet::set_planned_for_reuse(ShenandoahHeapRegion* r) {
+void ShenandoahCollectionSet::set_planned_for_reuse(const ShenandoahHeapRegion* r) {
   _planned_for_reuse.set_bit(r->index());
 }
 
