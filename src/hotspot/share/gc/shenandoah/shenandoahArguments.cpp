@@ -188,6 +188,13 @@ void ShenandoahArguments::initialize() {
     FLAG_SET_ERGO(ShenandoahGCHeuristics, "adaptive");
   }
 
+  if (ShenandoahConsolidatedForwardingTables && !ShenandoahCSetAllocationForwardingTable) {
+    if (!FLAG_IS_DEFAULT(ShenandoahCSetAllocationForwardingTable)) {
+      vm_exit_during_initialization("ShenandoahConsolidatedForwardingTables requires ShenandoahCSetAllocationForwardingTable");
+    }
+    FLAG_SET_ERGO(ShenandoahCSetAllocationForwardingTable, true);
+  }
+
   if (ShenandoahMomentaryAllocRateSampleWindow > ShenandoahRecentAllocRateSampleWindow
     || ShenandoahRecentAllocRateSampleWindow > ShenandoahAllocRateSampleWindow) {
     vm_exit_during_initialization(

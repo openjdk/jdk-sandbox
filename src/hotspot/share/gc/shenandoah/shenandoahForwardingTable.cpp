@@ -26,6 +26,7 @@
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.hpp"
+#include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "memory/resourceArea.hpp"
 #include "oops/markWord.hpp"
 #include "runtime/prefetch.inline.hpp"
@@ -176,6 +177,50 @@ static uint32_t next_prime(uint32_t n, uint32_t limit) {
     // Return 0 if we could not find a prime lower or equal to limit
     return 0;
   }
+}
+
+template <bool use_forward_table>
+uint32_t ShenandoahEarlyRecycleInfo<use_forward_table>::worst_table_entries(uint32_t num_forwardings) {
+  uint32_t const entry_words = _compact ? 1 : (uint32_t)(sizeof(FwdTableEntry) / sizeof(HeapWord*));
+  uint32_t const lf = ShenandoahForwardingTableLoadFactorPercent;
+  uint32_t const region_entries = (uint32_t)(ShenandoahHeapRegion::region_size_words() / entry_words);
+  uint32_t const usable = (num_forwardings * 100 + lf - 1) / lf;
+  return next_prime(MAX2(usable, 2u), region_entries);
+}
+
+template <bool use_forward_table>
+template <class Entry>
+HeapWord* ShenandoahEarlyRecycleInfo<use_forward_table>::plan_table_slot(
+    ShenandoahHeapRegion* carrier, HeapWord* const lo, uint32_t base_entries_prime) {
+  constexpr uint32_t entry_words = sizeof(Entry) / sizeof(HeapWord*);
+  uint32_t const entry_obj_align = MAX2(entry_words * (uint32_t)HeapWordSize, (uint32_t)MinObjAlignmentInBytes);
+  HeapWord* const carrier_end = carrier->end();
+  HeapWord* const base_hi = align_up(lo + (size_t)base_entries_prime * entry_words, entry_obj_align);
+  if (base_hi > carrier_end) {
+    return nullptr;
+  }
+
+  ShenandoahMarkingContext* const ctx = ShenandoahHeap::heap()->marking_context();
+  HeapWord* const scan_end = align_down(MIN2(base_hi, carrier->top()), entry_obj_align);
+  size_t const tombstones = (lo < scan_end) ? ctx->count_mark_bit_conflicts<entry_words>(lo, scan_end) : 0;
+  if (tombstones == 0) {
+    return base_hi;
+  }
+
+  uint32_t const region_entries = (uint32_t)(ShenandoahHeapRegion::region_size_words() / entry_words);
+  uint32_t const entries = next_prime(base_entries_prime + (uint32_t)tombstones, region_entries);
+  if (entries == 0) {
+    return nullptr;
+  }
+  HeapWord* const hi = align_up(lo + (size_t)entries * entry_words, entry_obj_align);
+  return (hi > carrier_end) ? nullptr : hi;
+}
+
+template <bool use_forward_table>
+HeapWord* ShenandoahEarlyRecycleInfo<use_forward_table>::plan_table_slot(
+    ShenandoahHeapRegion* carrier, HeapWord* const lo, uint32_t base_entries_prime) {
+  return _compact ? plan_table_slot<CompactFwdTableEntry>(carrier, lo, base_entries_prime)
+                  : plan_table_slot<FwdTableEntry>(carrier, lo, base_entries_prime);
 }
 
 template <bool use_forward_table>
@@ -507,11 +552,17 @@ template <bool use_forward_table>
 template<class Entry, bool b, typename>
 bool ShenandoahEarlyRecycleInfo<use_forward_table>::build(uint32_t num_entries) {
   fwt_build build = {};
-  ShenandoahHeapRegion* const carrier = _region;
   build._num_expected = num_entries;
-  build._carrier = carrier;
-  build._lo = carrier->bottom();
-  build._hi = carrier->end();
+  if (ShenandoahConsolidatedForwardingTables) {
+    if (!_region->take_table_placement(build._carrier, build._lo, build._hi)) {
+      assert(false, "CFT: reuse region %zu has no table carrier placement", _region->index());
+      return false;
+    }
+  } else {
+    build._carrier = _region;
+    build._lo = _region->bottom();
+    build._hi = _region->end();
+  }
   bool const initialized = initialize<Entry>(build);
   if (initialized) {
     // Track used slots in a scratch bitmap during construction, then zero
@@ -666,7 +717,7 @@ size_t ShenandoahEarlyRecycleInfo<use_forward_table>::estimate_reusable_words(si
   double const density = (double) live_words / (double) region_words;
   size_t body_span = region_words;
   if constexpr (use_forward_table) {
-    if (num_forwardings > 0 && density < 1.0) {
+    if (!ShenandoahConsolidatedForwardingTables && num_forwardings > 0 && density < 1.0) {
       uint32_t const lf = ShenandoahForwardingTableLoadFactorPercent;
       size_t const entry_words = use_compact() ? 1 : (sizeof(FwdTableEntry) / sizeof(HeapWord*));
       size_t const slots_words = (num_forwardings * 100 / lf) * entry_words;

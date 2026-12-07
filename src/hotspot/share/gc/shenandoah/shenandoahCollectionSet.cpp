@@ -51,7 +51,8 @@ ShenandoahCollectionSet::ShenandoahCollectionSet(ShenandoahHeap* heap, ReservedS
   _young_available_bytes_collected(0),
   _old_available_bytes_collected(0),
   _current_index(0),
-  _planned_for_reuse(_map_size, mtGC) {
+  _planned_for_reuse(_map_size, mtGC),
+  _planned_for_carrier(_map_size, mtGC) {
 
   // The collection set map is reserved to cover the entire heap *and* zero addresses.
   // This is needed to accept in-cset checks for both heap oops and nulls, freeing
@@ -141,7 +142,8 @@ void ShenandoahCollectionSet::switch_to_reuse_forwarding() {
 }
 
 void ShenandoahCollectionSet::optimize_reused_forwarding(size_t start_index, size_t stride) {
-  if (ShenandoahCSetAllocationForwardingTable && ShenandoahPruneFWTCollisionChains) {
+  if (ShenandoahCSetAllocationForwardingTable && ShenandoahPruneFWTCollisionChains &&
+      !ShenandoahConsolidatedForwardingTables) {
     ShenandoahHeap* heap = ShenandoahHeap::heap();
     size_t num_regions = heap->num_regions();
     for (size_t idx = start_index; idx < num_regions; idx += stride) {
@@ -170,6 +172,7 @@ void ShenandoahCollectionSet::clear() {
 
   Copy::zero_to_bytes(_cset_map._cset_map, _map_size);
   _planned_for_reuse.clear();
+  _planned_for_carrier.clear();
 
 #ifdef ASSERT
   for (size_t index = 0; index < _heap->num_regions(); index ++) {

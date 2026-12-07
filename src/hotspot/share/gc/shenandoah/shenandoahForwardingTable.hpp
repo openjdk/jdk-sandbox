@@ -338,6 +338,11 @@ public:
   template <bool b = use_forward_table, typename = std::enable_if_t<b == true>>
   static bool use_compact() { return _compact; }
 
+  static uint32_t worst_table_entries(uint32_t num_forwardings);
+  template <class Entry>
+  static HeapWord* plan_table_slot(ShenandoahHeapRegion* carrier, HeapWord* lo, uint32_t base_entries_prime);
+  static HeapWord* plan_table_slot(ShenandoahHeapRegion* carrier, HeapWord* lo, uint32_t base_entries_prime);
+
   static void initialize_globals();
 
   template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == true>>

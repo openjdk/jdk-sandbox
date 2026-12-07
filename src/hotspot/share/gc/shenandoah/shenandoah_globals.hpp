@@ -449,6 +449,9 @@
           "For reused cset regions, build address-based forwarding tables; "\
           "disable to keep mark-word forwarding and reuse the whole body.") \
                                                                             \
+  product(bool, ShenandoahConsolidatedForwardingTables, false, DIAGNOSTIC,  \
+          "Place forwarding tables in dedicated carrier cset regions.")     \
+                                                                            \
   product(bool, ShenandoahStagedEvac, true, DIAGNOSTIC,                     \
           "Stage cset evacuation (evacuate reuse candidates, build their "  \
           "forwarding tables, then evacuate the rest).")                    \

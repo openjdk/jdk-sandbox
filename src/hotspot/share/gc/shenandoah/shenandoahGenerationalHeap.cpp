@@ -192,6 +192,46 @@ static int compare_by_reuse_estimate(ReuseEstimate a, ReuseEstimate b) {
   return 0;
 }
 
+static void assign_table_carriers(ShenandoahCollectionSet* cset, ReuseEstimate* estimates, size_t n, size_t reuse_cut) {
+  uintx const max_density = ShenandoahCSetReuseMaxDensityPercent;
+  size_t const region_words = ShenandoahHeapRegion::region_size_words();
+  uint32_t const worst_fwd = (uint32_t) (region_words * max_density / 100);
+  uint32_t const base_entries_prime = ShenandoahEarlyRecycleInfo<true>::worst_table_entries(worst_fwd);
+
+  size_t extra_idx = (base_entries_prime == 0) ? n : reuse_cut;
+  ShenandoahHeapRegion* carrier = nullptr;
+  HeapWord* cursor = nullptr;
+
+  for (size_t reused_idx = 0; reused_idx < reuse_cut; reused_idx++) {
+    ShenandoahHeapRegion* const reused_region = estimates[reused_idx]._region;
+    HeapWord* hi = (carrier != nullptr)
+        ? ShenandoahEarlyRecycleInfo<true>::plan_table_slot(carrier, cursor, base_entries_prime)
+        : nullptr;
+    while (hi == nullptr && extra_idx < n) {
+      carrier = estimates[extra_idx++]._region;
+      cursor = carrier->bottom();
+      hi = ShenandoahEarlyRecycleInfo<true>::plan_table_slot(carrier, cursor, base_entries_prime);
+      if (hi != nullptr) {
+        cset->set_planned_for_carrier(carrier);
+      } else {
+        carrier = nullptr;
+      }
+    }
+    if (hi != nullptr) {
+      reused_region->set_table_placement(carrier, cursor, hi);
+      cset->set_planned_for_reuse(reused_region);
+      cursor = hi;
+    } else {
+      log_trace(gc)("CFT: no carrier for region %zu forwarding table; making it "
+                    "a table carrier instead of reusing it", reused_region->index());
+      reused_region->clear_table_placement();
+      cset->set_planned_for_carrier(reused_region);
+      carrier = reused_region;
+      cursor = reused_region->bottom();
+    }
+  }
+}
+
 class ShenandoahReuseEstimateTask : public WorkerTask {
 private:
   uint const           _nworkers;
@@ -249,14 +289,19 @@ void ShenandoahGenerationalHeap::plan_early_reuse() {
     }
     back_fill += potential;
   }
-  for (size_t i = 0; i < reuse_cut; i++) {
-    cset->set_planned_for_reuse(estimates[i]._region);
+  if (ShenandoahConsolidatedForwardingTables) {
+    assign_table_carriers(cset, estimates, n, reuse_cut);
+  } else {
+    for (size_t i = 0; i < reuse_cut; i++) {
+      cset->set_planned_for_reuse(estimates[i]._region);
+    }
   }
 }
 
 void ShenandoahGenerationalHeap::evacuate_collection_set(ShenandoahGeneration* generation, bool concurrent) {
   ShenandoahRegionIterator regions;
-  const bool staged = ShenandoahCSetReuse && ShenandoahStagedEvac;
+  const bool staged = ShenandoahCSetReuse &&
+                      (ShenandoahConsolidatedForwardingTables || ShenandoahStagedEvac);
   if (staged && concurrent) {
     using Stage = ShenandoahGenerationalEvacuationTask::Stage;
     {

@@ -300,6 +300,11 @@ private:
 
   size_t _reserved_body_words;
 
+  // Plan for consolidated FWT
+  ShenandoahHeapRegion* _table_carrier;
+  HeapWord* _table_lo;
+  HeapWord* _table_hi;
+
   union {
     ShenandoahEarlyRecycleInfo<true> _fwd_table;
     ShenandoahEarlyRecycleInfo<false> _notbl_info;
@@ -513,10 +518,11 @@ public:
 
   HeapWord* bottom() const      { return _bottom;  }
   HeapWord* end() const         { return _end;     }
-  // Allocation limit: fwt start if present, else end().
+  // Allocation limit: fwt start if present and in-region, else end().
   HeapWord* alloc_end() const {
     HeapWord* fwt = forwarding_table_start();
-    return (fwt != nullptr) ? align_down(fwt, MinObjAlignmentInBytes) : _end;
+    bool const in_region = (fwt != nullptr) && (fwt >= _bottom) && (fwt < _end);
+    return in_region ? align_down(fwt, MinObjAlignmentInBytes) : _end;
   }
 
   size_t capacity() const       { return byte_size(bottom(), end()); }
@@ -605,6 +611,16 @@ public:
   inline HeapWord* reuse_gap_start() const { return _reuse_gap_start; }
   inline HeapWord* reuse_gap_end()   const { return _reuse_gap_end; }
   inline void set_reuse_gap(HeapWord* start, size_t size) { _reuse_gap_start = start; _reuse_gap_end = start + size; }
+
+  inline void set_table_placement(ShenandoahHeapRegion* carrier, HeapWord* lo, HeapWord* hi) {
+    _table_carrier = carrier; _table_lo = lo; _table_hi = hi;
+  }
+  inline void clear_table_placement() { set_table_placement(nullptr, nullptr, nullptr); }
+  inline bool take_table_placement(ShenandoahHeapRegion*& carrier, HeapWord*& lo, HeapWord*& hi) {
+    carrier = _table_carrier; lo = _table_lo; hi = _table_hi;
+    clear_table_placement();
+    return carrier != nullptr;
+  }
 
   bool build_forwarding_table(size_t num_forwardings) {
     if (num_forwardings >= 0x100000000) {

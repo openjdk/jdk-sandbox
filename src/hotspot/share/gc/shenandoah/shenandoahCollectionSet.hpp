@@ -72,6 +72,7 @@ private:
   shenandoah_padding(1);
 
   CHeapBitMap           _planned_for_reuse;
+  CHeapBitMap           _planned_for_carrier;
 
 public:
   ShenandoahCollectionSet(ShenandoahHeap* heap, ReservedSpace space, char* heap_base);
@@ -113,6 +114,9 @@ public:
 
   inline bool is_planned_for_reuse(const ShenandoahHeapRegion* r) const;
   inline void set_planned_for_reuse(const ShenandoahHeapRegion* r);
+
+  inline bool is_planned_for_carrier(const ShenandoahHeapRegion* r) const;
+  inline void set_planned_for_carrier(const ShenandoahHeapRegion* r);
 
   inline bool use_forward_table(oop obj) const;
   inline bool use_forward_table(ShenandoahHeapRegion* r) const;

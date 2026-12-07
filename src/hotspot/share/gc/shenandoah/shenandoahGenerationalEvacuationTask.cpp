@@ -92,9 +92,9 @@ bool ShenandoahGenerationalEvacuationTask::process_in_this_stage(const Shenandoa
   const bool will_reuse = cset->is_reuse_eligible(r) &&
                           (!ShenandoahForwardingTableShortfallCutoff || cset->is_planned_for_reuse(r));
   switch (_stage) {
-    case Stage::EvacuateReuse: return will_reuse;
+    case Stage::EvacuateReuse: return will_reuse || cset->is_planned_for_carrier(r);
     case Stage::BuildTables:   return will_reuse;
-    case Stage::EvacuateRest:  return !will_reuse;
+    case Stage::EvacuateRest:  return !(will_reuse || cset->is_planned_for_carrier(r));
     default:                   return true;
   }
 }

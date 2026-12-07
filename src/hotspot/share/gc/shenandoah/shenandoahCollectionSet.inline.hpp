@@ -89,6 +89,14 @@ void ShenandoahCollectionSet::set_planned_for_reuse(const ShenandoahHeapRegion* 
   _planned_for_reuse.set_bit(r->index());
 }
 
+bool ShenandoahCollectionSet::is_planned_for_carrier(const ShenandoahHeapRegion* r) const {
+  return _planned_for_carrier.at(r->index());
+}
+
+void ShenandoahCollectionSet::set_planned_for_carrier(const ShenandoahHeapRegion* r) {
+  _planned_for_carrier.set_bit(r->index());
+}
+
 size_t ShenandoahCollectionSet::get_live_bytes_in_old_regions() const {
   return _old_bytes_to_evacuate;
 }
