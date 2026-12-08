@@ -1,0 +1,36 @@
+/*
+ * Copyright (c) 2026, BELLSOFT. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+
+#ifndef SHARE_GC_SHENANDOAH_SHENANDOAHMAPPER_HPP
+#define SHARE_GC_SHENANDOAH_SHENANDOAHMAPPER_HPP
+
+#include "memory/allStatic.hpp"
+#include "utilities/globalDefinitions.hpp"
+
+class ShenandoahMapper : public AllStatic {
+ public:
+  static size_t reserve_bytes(size_t heap_bytes);
+  static void   initialize(char* real_base, size_t heap_bytes);
+
+  static void   commit_heap(char* addr, size_t size, const char* mesg);
+  static void   commit_heap(char* addr, size_t size, size_t alignment_hint, const char* mesg);
+  static void   uncommit_heap(char* addr, size_t size);
+};
+
+#endif // SHARE_GC_SHENANDOAH_SHENANDOAHMAPPER_HPP

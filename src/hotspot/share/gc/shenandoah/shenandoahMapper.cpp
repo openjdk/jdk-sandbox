@@ -1,0 +1,40 @@
+/*
+ * Copyright (c) 2026, BELLSOFT. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+
+#include "gc/shenandoah/shenandoahMapper.hpp"
+#include "runtime/os.hpp"
+
+size_t ShenandoahMapper::reserve_bytes(size_t heap_bytes) {
+  return heap_bytes;
+}
+
+void ShenandoahMapper::initialize(char* real_base, size_t heap_bytes) {
+}
+
+void ShenandoahMapper::commit_heap(char* addr, size_t size, const char* mesg) {
+  os::commit_memory_or_exit(addr, size, false, mesg);
+}
+
+void ShenandoahMapper::commit_heap(char* addr, size_t size, size_t alignment_hint, const char* mesg) {
+  os::commit_memory_or_exit(addr, size, alignment_hint, false, mesg);
+}
+
+void ShenandoahMapper::uncommit_heap(char* addr, size_t size) {
+  os::uncommit_memory(addr, size);
+}

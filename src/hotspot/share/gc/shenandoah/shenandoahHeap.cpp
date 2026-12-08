@@ -62,6 +62,7 @@
 #include "gc/shenandoah/shenandoahHeapRegionClosures.hpp"
 #include "gc/shenandoah/shenandoahHeapRegionSet.hpp"
 #include "gc/shenandoah/shenandoahInitLogger.hpp"
+#include "gc/shenandoah/shenandoahMapper.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "gc/shenandoah/shenandoahMemoryPool.hpp"
 #include "gc/shenandoah/shenandoahMonitoringSupport.hpp"
@@ -219,10 +220,12 @@ jint ShenandoahHeap::initialize() {
   // Reserve and commit memory for heap
   //
 
-  ReservedHeapSpace heap_rs = Universe::reserve_heap(max_byte_size, heap_alignment);
+  size_t heap_reserve_bytes = ShenandoahMapper::reserve_bytes(max_byte_size);
+  ReservedHeapSpace heap_rs = Universe::reserve_heap(heap_reserve_bytes, heap_alignment);
   initialize_reserved_region(heap_rs);
   _heap_region = MemRegion((HeapWord*)heap_rs.base(), max_byte_size / HeapWordSize);
   _heap_region_special = heap_rs.special();
+  ShenandoahMapper::initialize(heap_rs.base(), max_byte_size);
 
   assert((((size_t) base()) & ShenandoahHeapRegion::region_size_bytes_mask()) == 0,
          "Misaligned heap: " PTR_FORMAT, p2i(base()));
@@ -245,8 +248,7 @@ jint ShenandoahHeap::initialize() {
 
   ReservedSpace sh_rs = heap_rs.first_part(max_byte_size);
   if (!_heap_region_special) {
-    os::commit_memory_or_exit(sh_rs.base(), _initial_size, heap_alignment, false,
-                              "Cannot commit heap memory");
+    ShenandoahMapper::commit_heap(sh_rs.base(), _initial_size, heap_alignment, "Cannot commit heap memory");
   }
 
   BarrierSet::set_barrier_set(new ShenandoahBarrierSet(this, _heap_region));

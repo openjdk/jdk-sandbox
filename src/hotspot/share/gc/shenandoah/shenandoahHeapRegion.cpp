@@ -32,6 +32,7 @@
 #include "gc/shenandoah/shenandoahGeneration.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.hpp"
+#include "gc/shenandoah/shenandoahMapper.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "gc/shenandoah/shenandoahOldGeneration.hpp"
 #include "gc/shenandoah/shenandoahScanRemembered.inline.hpp"
@@ -895,7 +896,7 @@ size_t ShenandoahHeapRegion::setup_sizes(size_t max_heap_size) {
 void ShenandoahHeapRegion::do_commit() {
   ShenandoahHeap* heap = ShenandoahHeap::heap();
   if (!heap->is_heap_region_special()) {
-    os::commit_memory_or_exit((char*) bottom(), RegionSizeBytes, false, "Unable to commit region");
+    ShenandoahMapper::commit_heap((char*) bottom(), RegionSizeBytes, "Unable to commit region");
   }
   if (!heap->is_bitmap_region_special()) {
     heap->commit_bitmap_slice(this);
@@ -912,7 +913,7 @@ void ShenandoahHeapRegion::do_commit() {
 void ShenandoahHeapRegion::do_uncommit() {
   ShenandoahHeap* heap = ShenandoahHeap::heap();
   if (!heap->is_heap_region_special()) {
-    os::uncommit_memory((char *) bottom(), RegionSizeBytes);
+    ShenandoahMapper::uncommit_heap((char *) bottom(), RegionSizeBytes);
   }
   if (!heap->is_bitmap_region_special()) {
     heap->uncommit_bitmap_slice(this);
