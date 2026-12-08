@@ -254,10 +254,10 @@ class alignas(CACHE_LINE_SIZE_IN_BYTES) ShenandoahEarlyRecycleInfo {
   void clear_unused_slots(const BitMap& used);
 
   template <bool b = use_forward_table, typename = std::enable_if_t<b == true>>
-  static uint64_t hash(HeapWord* original, void* table);
+  static uint64_t hash(HeapWord* original, void* salt);
 
   template <bool b = use_forward_table, typename = std::enable_if_t<b == true>>
-  inline void probe_of(void* table, uint32_t num_entries, HeapWord* original, uint32_t& index, uint32_t& stride) const;
+  inline void probe_of(void* salt, uint32_t num_entries, HeapWord* original, uint32_t& index, uint32_t& stride) const;
 
   template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == true>>
   inline uint32_t reserve_forwarding(fwt_build& build, BitMap& used, uint32_t index, uint32_t stride, Entry& replaced,

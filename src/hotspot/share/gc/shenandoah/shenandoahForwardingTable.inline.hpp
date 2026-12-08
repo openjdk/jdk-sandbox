@@ -78,14 +78,14 @@ inline bool CompactFwdTableEntry::is_marked(ShenandoahMarkingContext* ctx) const
 
 template <bool use_forward_table>
 template <bool b, typename>
-inline uint64_t ShenandoahEarlyRecycleInfo<use_forward_table>::hash(HeapWord* original, void* table) {
- return FastHash::get_hash64(reinterpret_cast<uint64_t>(original), reinterpret_cast<uint64_t>(table));
+inline uint64_t ShenandoahEarlyRecycleInfo<use_forward_table>::hash(HeapWord* original, void* salt) {
+ return FastHash::get_hash64(reinterpret_cast<uint64_t>(original), reinterpret_cast<uint64_t>(salt));
 }
 
 template <bool use_forward_table>
 template <bool b, typename>
-inline void ShenandoahEarlyRecycleInfo<use_forward_table>::probe_of(void* table, uint32_t num_entries, HeapWord* original, uint32_t& index, uint32_t& stride) const {
-  uint64_t const h = hash(original, table);
+inline void ShenandoahEarlyRecycleInfo<use_forward_table>::probe_of(void* salt, uint32_t num_entries, HeapWord* original, uint32_t& index, uint32_t& stride) const {
+  uint64_t const h = hash(original, salt);
   uint64_t const truncated_h = h & 0xffffffff;
   // [0, N-1] from low bits of h
   // Assume that the low-order bits of h hold a "randomly distributed" pattern of bits derived from original and _table.
@@ -111,7 +111,8 @@ HeapWord* ShenandoahEarlyRecycleInfo<use_forward_table>::forwardee(HeapWord* con
   }
   uint32_t start_index, stride;
   Entry* table = reinterpret_cast<Entry*>(_u._fwt._table);
-  probe_of(table, _u._fwt._num_entries, original, start_index, stride);
+  void* const salt = table;
+  probe_of(salt, _u._fwt._num_entries, original, start_index, stride);
   size_t index = start_index;
   uint probes = 0;
   // In the case that we are searching a forwardee at the same time the collision chains are being pruned, we need
@@ -180,8 +181,9 @@ template <class Entry, bool b, typename>
 inline uint32_t ShenandoahEarlyRecycleInfo<use_forward_table>::prune_collision_chain(HeapWord* original, HeapWord* forwardee) {
   uint32_t start_index, stride;
   Entry* table = reinterpret_cast<Entry*>(_u._fwt._table);
+  void* const salt = table;
   HeapWord* const region_base = _region->bottom();
-  probe_of(table, _u._fwt._num_entries, original, start_index, stride);
+  probe_of(salt, _u._fwt._num_entries, original, start_index, stride);
   uint32_t collision_chain_depth = 0;
   uint32_t index = start_index;
   while (table[index].is_used()) {
