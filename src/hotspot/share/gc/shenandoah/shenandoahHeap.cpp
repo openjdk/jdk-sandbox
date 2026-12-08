@@ -221,7 +221,7 @@ jint ShenandoahHeap::initialize() {
 
   ReservedHeapSpace heap_rs = Universe::reserve_heap(max_byte_size, heap_alignment);
   initialize_reserved_region(heap_rs);
-  _heap_region = MemRegion((HeapWord*)heap_rs.base(), heap_rs.size() / HeapWordSize);
+  _heap_region = MemRegion((HeapWord*)heap_rs.base(), max_byte_size / HeapWordSize);
   _heap_region_special = heap_rs.special();
 
   assert((((size_t) base()) & ShenandoahHeapRegion::region_size_bytes_mask()) == 0,
@@ -234,11 +234,11 @@ jint ShenandoahHeap::initialize() {
 #if SHENANDOAH_OPTIMIZED_MARKTASK
   // The optimized ShenandoahMarkTask takes some bits away from the full object bits.
   // Fail if we ever attempt to address more than we can.
-  if ((uintptr_t)heap_rs.end() >= ShenandoahMarkTask::max_addressable()) {
+  if ((uintptr_t)end() >= ShenandoahMarkTask::max_addressable()) {
     FormatBuffer<512> buf("Shenandoah reserved [" PTR_FORMAT ", " PTR_FORMAT") for the heap, \n"
                           "but max object address is " PTR_FORMAT ". Try to reduce heap size, or try other \n"
                           "VM options that allocate heap at lower addresses (HeapBaseMinAddress, AllocateHeapAt, etc).",
-                p2i(heap_rs.base()), p2i(heap_rs.end()), ShenandoahMarkTask::max_addressable());
+                p2i(base()), p2i(end()), ShenandoahMarkTask::max_addressable());
     vm_exit_during_initialization("Fatal Error", buf);
   }
 #endif
@@ -261,7 +261,7 @@ jint ShenandoahHeap::initialize() {
     _old_generation = new ShenandoahOldGeneration(max_workers());
   }
 
-  assert(_heap_region.byte_size() == heap_rs.size(), "Need to know reserved size for card table");
+  assert(_heap_region.byte_size() == max_byte_size, "Need to know reserved size for card table");
 
   //
   // Worker threads must be initialized after the barrier is configured
@@ -282,7 +282,8 @@ jint ShenandoahHeap::initialize() {
   // Reserve and commit memory for bitmap(s)
   //
 
-  size_t bitmap_size_orig = ShenandoahMarkBitMap::compute_size(heap_rs.size());
+  const MemRegion bitmap_covered((HeapWord*)base(), max_byte_size / HeapWordSize);
+  size_t bitmap_size_orig = ShenandoahMarkBitMap::compute_size(max_byte_size);
   _bitmap_size = align_up(bitmap_size_orig, bitmap_page_size);
 
   size_t bitmap_bytes_per_region = reg_size_bytes / ShenandoahMarkBitMap::heap_map_factor();
@@ -327,7 +328,9 @@ jint ShenandoahHeap::initialize() {
 
   ShenandoahEarlyRecycleInfo<true>::initialize_globals();
 
-  _marking_context = new ShenandoahMarkingContext(_heap_region, _bitmap_region, _num_regions);
+  _marking_context = new ShenandoahMarkingContext(bitmap_covered, _bitmap_region, _num_regions);
+
+  const MemRegion aux_bitmap_covered = bitmap_covered;
 
   if (ShenandoahVerify) {
     ReservedSpace verify_bitmap = reserve(_bitmap_size, bitmap_page_size);
@@ -341,7 +344,7 @@ jint ShenandoahHeap::initialize() {
     }
     MemTracker::record_virtual_memory_tag(verify_bitmap, mtGC);
     MemRegion verify_bitmap_region = MemRegion((HeapWord *) verify_bitmap.base(), verify_bitmap.size() / HeapWordSize);
-    _verification_bit_map.initialize(_heap_region, verify_bitmap_region);
+    _verification_bit_map.initialize(aux_bitmap_covered, verify_bitmap_region);
     _verifier = new ShenandoahVerifier(this, &_verification_bit_map);
   }
 
@@ -356,7 +359,7 @@ jint ShenandoahHeap::initialize() {
   MemTracker::record_virtual_memory_tag(aux_bitmap, mtGC);
   _aux_bitmap_region = MemRegion((HeapWord*) aux_bitmap.base(), aux_bitmap.size() / HeapWordSize);
   _aux_bitmap_region_special = aux_bitmap.special();
-  _aux_bit_map.initialize(_heap_region, _aux_bitmap_region);
+  _aux_bit_map.initialize(aux_bitmap_covered, _aux_bitmap_region);
 
   //
   // Create regions and region sets
@@ -382,7 +385,7 @@ jint ShenandoahHeap::initialize() {
   // If not successful, bite a bullet and allocate at whatever address.
   {
     const size_t cset_align = MAX2<size_t>(os::vm_page_size(), os::vm_allocation_granularity());
-    const size_t cset_size = align_up(((size_t) sh_rs.base() + sh_rs.size()) >> ShenandoahHeapRegion::region_size_bytes_shift(), cset_align);
+    const size_t cset_size = align_up(((size_t) heap_rs.end()) >> ShenandoahHeapRegion::region_size_bytes_shift(), cset_align);
     const size_t cset_page_size = os::vm_page_size();
 
     uintptr_t min = round_up_power_of_2(cset_align);
