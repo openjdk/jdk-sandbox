@@ -246,10 +246,10 @@ private:
   static size_t MaxTLABSizeBytes;
   static size_t MaxTLABSizeWords;
 
-  // Never updated fields
-  size_t const _index;
-  HeapWord* const _bottom;
-  HeapWord* const _end;
+  uint32_t _range_index;
+  uint32_t const _index;
+  HeapWord* _bottom;
+  HeapWord* _end;
 
   // Rarely updated fields
   HeapWord* _alt_top;
@@ -294,7 +294,6 @@ private:
 
   // This is only read/written by a gc worker to avoid unnecessary bitmap resets
   bool _needs_bitmap_reset;
-
   // Not every reusable region is early recycled.
   bool _early_recycled;
 
@@ -406,6 +405,10 @@ public:
 
   inline size_t index() const {
     return _index;
+  }
+
+  inline size_t range_index() const {
+    return _range_index;
   }
 
   static bool is_in_same_region(const void* p, oop obj) {

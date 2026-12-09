@@ -49,6 +49,7 @@
 #include "gc/shenandoah/shenandoahClosures.inline.hpp"
 #include "gc/shenandoah/shenandoahCodeRoots.hpp"
 #include "gc/shenandoah/shenandoahCollectionSet.hpp"
+#include "gc/shenandoah/shenandoahCollectionSet.inline.hpp"
 #include "gc/shenandoah/shenandoahCollectorPolicy.hpp"
 #include "gc/shenandoah/shenandoahConcurrentMark.hpp"
 #include "gc/shenandoah/shenandoahControlThread.hpp"
@@ -62,7 +63,7 @@
 #include "gc/shenandoah/shenandoahHeapRegionClosures.hpp"
 #include "gc/shenandoah/shenandoahHeapRegionSet.hpp"
 #include "gc/shenandoah/shenandoahInitLogger.hpp"
-#include "gc/shenandoah/shenandoahMapper.hpp"
+#include "gc/shenandoah/shenandoahMapper.inline.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "gc/shenandoah/shenandoahMemoryPool.hpp"
 #include "gc/shenandoah/shenandoahMonitoringSupport.hpp"
@@ -287,6 +288,9 @@ jint ShenandoahHeap::initialize() {
   const MemRegion bitmap_covered((HeapWord*)base(), max_byte_size / HeapWordSize);
   size_t bitmap_size_orig = ShenandoahMarkBitMap::compute_size(max_byte_size);
   _bitmap_size = align_up(bitmap_size_orig, bitmap_page_size);
+  if (ShenandoahDoubleMap) {
+    _bitmap_size *= 2;
+  }
 
   size_t bitmap_bytes_per_region = reg_size_bytes / ShenandoahMarkBitMap::heap_map_factor();
 
@@ -326,13 +330,21 @@ jint ShenandoahHeap::initialize() {
   if (!_bitmap_region_special) {
     os::commit_memory_or_exit((char *) _bitmap_region.start(), bitmap_init_commit, bitmap_page_size, false,
                               "Cannot commit bitmap memory");
+    if (ShenandoahDoubleMap) {
+      const size_t half = _bitmap_size / 2;
+      const size_t shadow_init_commit = MIN2(bitmap_init_commit, half);
+      os::commit_memory_or_exit((char *) _bitmap_region.start() + half, shadow_init_commit, bitmap_page_size, false,
+                                "Cannot commit shadow bitmap memory");
+    }
   }
 
   ShenandoahEarlyRecycleInfo<true>::initialize_globals();
 
   _marking_context = new ShenandoahMarkingContext(bitmap_covered, _bitmap_region, _num_regions);
 
-  const MemRegion aux_bitmap_covered = bitmap_covered;
+  const MemRegion aux_bitmap_covered = ShenandoahDoubleMap
+      ? MemRegion(bitmap_covered.start(), bitmap_covered.word_size() * 2)
+      : bitmap_covered;
 
   if (ShenandoahVerify) {
     ReservedSpace verify_bitmap = reserve(_bitmap_size, bitmap_page_size);
@@ -422,8 +434,9 @@ jint ShenandoahHeap::initialize() {
                                             cset_rs.size(), cset_rs.page_size());
   }
 
-  _regions = NEW_C_HEAP_ARRAY(ShenandoahHeapRegion*, _num_regions, mtGC);
-  _affiliations = NEW_C_HEAP_ARRAY(uint8_t, _num_regions, mtGC);
+  _regions_len = _num_regions * (ShenandoahDoubleMap ? 2 : 1);
+  _regions = NEW_C_HEAP_ARRAY(ShenandoahHeapRegion*, _regions_len, mtGC);
+  _affiliations = NEW_C_HEAP_ARRAY(uint8_t, _regions_len, mtGC);
   _biased_affiliations = _affiliations - (p2u(base()) >> ShenandoahHeapRegion::region_size_bytes_shift());
 
   {
@@ -438,9 +451,19 @@ jint ShenandoahHeap::initialize() {
 
       _marking_context->initialize_top_at_mark_start(r);
       _regions[i] = r;
-      assert(!collection_set()->is_in(i), "New region should not be in collection set");
+      assert(!collection_set()->is_in(r), "New region should not be in collection set");
 
       _affiliations[i] = ShenandoahAffiliation::FREE;
+      if (ShenandoahDoubleMap) {
+        _affiliations[i + _num_regions] = ShenandoahAffiliation::FREE;
+      }
+
+    }
+
+    if (ShenandoahDoubleMap) {
+      for (size_t i = 0; i < _num_regions; i++) {
+        _regions[_num_regions + i] = _regions[i];
+      }
     }
 
     if (mode()->is_generational()) {
@@ -495,8 +518,8 @@ jint ShenandoahHeap::initialize() {
 
   _liveness_cache = NEW_C_HEAP_ARRAY(ShenandoahLiveData*, _max_workers, mtGC);
   for (uint worker = 0; worker < _max_workers; worker++) {
-    _liveness_cache[worker] = NEW_C_HEAP_ARRAY(ShenandoahLiveData, _num_regions, mtGC);
-    Copy::fill_to_bytes(_liveness_cache[worker], _num_regions * sizeof(ShenandoahLiveData));
+    _liveness_cache[worker] = NEW_C_HEAP_ARRAY(ShenandoahLiveData, _regions_len, mtGC);
+    Copy::fill_to_bytes(_liveness_cache[worker], _regions_len * sizeof(ShenandoahLiveData));
   }
 
   // There should probably be Shenandoah-specific options for these,
@@ -581,6 +604,7 @@ ShenandoahHeap::ShenandoahHeap(ShenandoahCollectorPolicy* policy) :
   _safepoint_workers(nullptr),
   _heap_region_special(false),
   _num_regions(0),
+  _regions_len(0),
   _regions(nullptr),
   _affiliations(nullptr),
   _biased_affiliations(nullptr),
@@ -2879,6 +2903,14 @@ void ShenandoahHeap::commit_bitmap_slice(ShenandoahHeapRegion* r) {
   if (AlwaysPreTouch) {
     os::pretouch_memory(start, start + len, _pretouch_bitmap_page_size);
   }
+
+  if (ShenandoahDoubleMap) {
+    char* shadow_start = start + _bitmap_size / 2;
+    os::commit_memory_or_exit(shadow_start, len, false, "Unable to commit bitmap slice");
+    if (AlwaysPreTouch) {
+      os::pretouch_memory(shadow_start, shadow_start + len, _pretouch_bitmap_page_size);
+    }
+  }
 }
 
 void ShenandoahHeap::uncommit_bitmap_slice(ShenandoahHeapRegion *r) {
@@ -2898,6 +2930,10 @@ void ShenandoahHeap::uncommit_bitmap_slice(ShenandoahHeapRegion *r) {
 
   char* addr = (char*) _bitmap_region.start() + off;
   os::uncommit_memory(addr, len);
+
+  if (ShenandoahDoubleMap) {
+    os::uncommit_memory(addr + _bitmap_size / 2, len);
+  }
 }
 
 void ShenandoahHeap::forbid_uncommit() {
@@ -3020,7 +3056,7 @@ ShenandoahLiveData* ShenandoahHeap::get_liveness_cache(uint worker_id) {
 #ifdef ASSERT
   assert(_liveness_cache != nullptr, "sanity");
   assert(worker_id < _max_workers, "sanity");
-  for (uint i = 0; i < num_regions(); i++) {
+  for (size_t i = 0; i < _regions_len; i++) {
     assert(_liveness_cache[worker_id][i] == 0, "liveness cache should be empty");
   }
 #endif
@@ -3031,7 +3067,7 @@ void ShenandoahHeap::flush_liveness_cache(uint worker_id) {
   assert(worker_id < _max_workers, "sanity");
   assert(_liveness_cache != nullptr, "sanity");
   ShenandoahLiveData* ld = _liveness_cache[worker_id];
-  for (uint i = 0; i < num_regions(); i++) {
+  for (size_t i = 0; i < _regions_len; i++) {
     ShenandoahLiveData live = ld[i];
     if (live > 0) {
       ShenandoahHeapRegion* r = get_region(i);

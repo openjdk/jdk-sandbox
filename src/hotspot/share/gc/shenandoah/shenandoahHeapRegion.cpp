@@ -60,6 +60,7 @@ size_t ShenandoahHeapRegion::MaxTLABSizeBytes = 0;
 size_t ShenandoahHeapRegion::MaxTLABSizeWords = 0;
 
 ShenandoahHeapRegion::ShenandoahHeapRegion(HeapWord* start, size_t index, bool committed) :
+  _range_index(index),
   _index(index),
   _bottom(start),
   _end(start + RegionSizeWords),
@@ -495,7 +496,7 @@ void ShenandoahHeapRegion::set_live_data(size_t s) {
 
 void ShenandoahHeapRegion::print_on(outputStream* st) const {
   st->print("|");
-  st->print("%5zu", this->_index);
+  st->print("%5u", this->_index);
 
   switch (state()) {
     case _empty_uncommitted:

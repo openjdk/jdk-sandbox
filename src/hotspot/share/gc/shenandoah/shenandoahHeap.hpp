@@ -295,6 +295,7 @@ private:
   MemRegion _heap_region;
   bool      _heap_region_special;
   size_t    _num_regions;
+  size_t    _regions_len;
   ShenandoahHeapRegion** _regions;
   uint8_t* _affiliations;       // Holds array of enum ShenandoahAffiliation, including FREE status in non-generational mode
   uint8_t* _biased_affiliations;
@@ -305,10 +306,15 @@ public:
   inline HeapWord* end()  const { return _heap_region.end(); }
 
   inline size_t num_regions() const { return _num_regions; }
+  inline size_t num_ranges() const { return _regions_len; }
   inline bool is_heap_region_special() { return _heap_region_special; }
 
   inline ShenandoahHeapRegion* heap_region_containing(const void* addr) const;
   inline size_t heap_region_index_containing(const void* addr) const;
+
+#ifdef ASSERT
+  inline HeapWord* canonicalize(const void* addr) const;
+#endif
 
   inline ShenandoahHeapRegion* get_region(size_t region_idx) const;
 

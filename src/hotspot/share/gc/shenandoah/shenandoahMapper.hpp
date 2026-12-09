@@ -29,6 +29,10 @@
 #include "utilities/globalDefinitions.hpp"
 
 class ShenandoahMapper : public AllStatic {
+ private:
+  static size_t _shadow_offset;
+  static char*  _shadow_base;
+
  public:
   static size_t reserve_bytes(size_t heap_bytes);
   static void   initialize(char* real_base, size_t heap_bytes);
@@ -36,6 +40,13 @@ class ShenandoahMapper : public AllStatic {
   static void   commit_heap(char* addr, size_t size, const char* mesg);
   static void   commit_heap(char* addr, size_t size, size_t alignment_hint, const char* mesg);
   static void   uncommit_heap(char* addr, size_t size);
+
+  static size_t shadow_offset() { return _shadow_offset; }
+  static HeapWord* to_shadow(HeapWord* real_addr) { return real_addr + (_shadow_offset / HeapWordSize); }
+
+#ifdef ASSERT
+  static inline HeapWord* canonicalize(const void* addr);
+#endif
 };
 
 #endif // SHARE_GC_SHENANDOAH_SHENANDOAHMAPPER_HPP

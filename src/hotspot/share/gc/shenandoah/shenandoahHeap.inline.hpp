@@ -45,6 +45,7 @@
 #include "gc/shenandoah/shenandoahGeneration.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegionSet.inline.hpp"
+#include "gc/shenandoah/shenandoahMapper.inline.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "gc/shenandoah/shenandoahPrefetch.inline.hpp"
 #include "gc/shenandoah/shenandoahThreadLocalData.hpp"
@@ -64,8 +65,11 @@ inline ShenandoahHeap* ShenandoahHeap::heap() {
 
 inline ShenandoahHeapRegion* ShenandoahRegionIterator::next() {
   size_t new_index = _index.add_then_fetch((size_t) 1, memory_order_relaxed);
-  // get_region() provides the bounds-check and returns null on OOB.
-  return _heap->get_region(new_index - 1);
+  const size_t index = new_index - 1;
+  if (index >= _heap->num_regions()) {
+    return nullptr;
+  }
+  return _heap->get_region(index);
 }
 
 inline WorkerThreads* ShenandoahHeap::workers() const {
@@ -88,17 +92,25 @@ inline size_t ShenandoahHeap::get_gc_no_progress_count() const {
   return _gc_no_progress_count.load_relaxed();
 }
 
+#ifdef ASSERT
+inline HeapWord* ShenandoahHeap::canonicalize(const void* addr) const {
+  return ShenandoahMapper::canonicalize(addr);
+}
+#endif
+
 inline size_t ShenandoahHeap::heap_region_index_containing(const void* addr) const {
   uintptr_t region_start = ((uintptr_t) addr);
   uintptr_t index = (region_start - (uintptr_t) base()) >> ShenandoahHeapRegion::region_size_bytes_shift();
-  assert(index < num_regions(), "Region index is in bounds: " PTR_FORMAT, p2i(addr));
+  assert(index < _regions_len, "Region index is in bounds: " PTR_FORMAT, p2i(addr));
   return index;
 }
 
 inline ShenandoahHeapRegion* ShenandoahHeap::heap_region_containing(const void* addr) const {
   size_t index = heap_region_index_containing(addr);
   ShenandoahHeapRegion* const result = get_region(index);
-  assert(addr >= result->bottom() && addr < result->end(), "Heap region contains the address: " PTR_FORMAT, p2i(addr));
+  assert(canonicalize(addr) >= canonicalize(result->bottom()) &&
+         canonicalize(addr) < canonicalize(result->bottom()) + ShenandoahHeapRegion::region_size_words(),
+         "Heap region contains the address: " PTR_FORMAT, p2i(addr));
   return result;
 }
 
@@ -444,6 +456,9 @@ inline void ShenandoahHeap::set_affiliation(ShenandoahHeapRegion* r, ShenandoahA
   assert_lock_for_affiliation(region_affiliation(r), new_affiliation);
 #endif
   AtomicAccess::store(_affiliations + r->index(), (uint8_t) new_affiliation);
+  if (ShenandoahDoubleMap) {
+    AtomicAccess::store(_affiliations + r->index() + _num_regions, (uint8_t) new_affiliation);
+  }
 }
 
 inline ShenandoahAffiliation ShenandoahHeap::region_affiliation(size_t index) const {
@@ -665,7 +680,7 @@ inline void ShenandoahHeap::marked_object_oop_iterate(ShenandoahHeapRegion* regi
 }
 
 inline ShenandoahHeapRegion* ShenandoahHeap::get_region(size_t region_idx) const {
-  if (region_idx < _num_regions) {
+  if (region_idx < _regions_len) {
     return _regions[region_idx];
   } else {
     return nullptr;

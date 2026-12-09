@@ -33,6 +33,8 @@
 #include "gc/shenandoah/shenandoahCollectionSet.inline.hpp"
 #include "gc/shenandoah/shenandoahForwarding.inline.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
+#include "gc/shenandoah/shenandoahMapper.hpp"
+#include "gc/shenandoah/shenandoahMapper.inline.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "gc/shenandoah/shenandoahScanRemembered.inline.hpp"
 #include "gc/shenandoah/shenandoahStackWatermark.hpp"
@@ -63,7 +65,12 @@ ShenandoahBarrierSet::ShenandoahBarrierSet(ShenandoahHeap* heap, MemRegion heap_
   _satb_mark_queue_set(&_satb_mark_queue_buffer_allocator)
 {
   if (ShenandoahCardBarrier) {
-    _card_table = new ShenandoahCardTable(heap_region);
+    MemRegion card_region = heap_region;
+    if (ShenandoahDoubleMap) {
+      size_t covered_words = (ShenandoahMapper::shadow_offset() + heap_region.byte_size()) / HeapWordSize;
+      card_region = MemRegion(heap_region.start(), covered_words);
+    }
+    _card_table = new ShenandoahCardTable(card_region);
     _card_table->initialize();
   }
 }

@@ -30,11 +30,24 @@
 #include "oops/oopsHierarchy.hpp"
 #include "utilities/globalDefinitions.hpp"
 
-inline CSetState ShenandoahCSetMap::cset_state(size_t region_idx) const {
-  return _cset_map[region_idx];
+inline CSetState ShenandoahCSetMap::cset_state(size_t range_idx) const {
+#ifdef ASSERT
+  if (_shadow_idx_base != 0 && _cset_map[range_idx] != CSetState::NOT_IN_CSET) {
+    const size_t sibling = range_idx < _shadow_idx_base ? range_idx + _shadow_idx_base
+                                                        : range_idx - _shadow_idx_base;
+    assert(_cset_map[sibling] == CSetState::NOT_IN_CSET,
+           "range %zu and its sibling view both carry a cset state", range_idx);
+  }
+#endif
+  return _cset_map[range_idx];
 }
 inline CSetState ShenandoahCSetMap::cset_state(const ShenandoahHeapRegion* region) const {
-  return cset_state(region->index());
+  const size_t idx = region->index();
+  const CSetState v = cset_state(idx);
+  if (v != CSetState::NOT_IN_CSET || _shadow_idx_base == 0) {
+    return v;
+  }
+  return cset_state(idx + _shadow_idx_base);
 }
 
 inline CSetState ShenandoahCSetMap::cset_state(void* loc) const {

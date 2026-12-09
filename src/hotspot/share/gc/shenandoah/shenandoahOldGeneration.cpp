@@ -123,7 +123,7 @@ ShenandoahOldGeneration::ShenandoahOldGeneration(uint max_queues)
 
   if (ShenandoahCardBarrier) {
     ShenandoahCardTable* card_table = ShenandoahBarrierSet::barrier_set()->card_table();
-    size_t card_count = card_table->cards_required(ShenandoahHeap::heap()->reserved_region().word_size());
+    size_t card_count = card_table->last_valid_index() + 1;
     auto rs = new ShenandoahDirectCardMarkRememberedSet(card_table, card_count);
     _card_scan = new ShenandoahScanRemembered(rs);
   }

@@ -41,6 +41,7 @@ class ShenandoahCollectionSet : public CHeapObj<mtGC> {
 
 private:
   size_t const          _map_size;
+  size_t const          _map_view_size;
   ReservedSpace         _map_space;
   ShenandoahCSetMap     _cset_map;
 

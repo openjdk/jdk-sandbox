@@ -439,6 +439,9 @@ void ShenandoahAsserts::assert_marked_strong(void *interior_loc, oop obj, const 
 }
 
 void ShenandoahAsserts::assert_bitmap_clear_above_top(ShenandoahHeapRegion* region) {
+  if (ShenandoahDoubleMap) {
+    return;
+  }
   ShenandoahMarkingContext* const ctx = ShenandoahHeap::heap()->marking_context();
   const HeapWord* top_bitmap = ctx->top_bitmap(region);
   // Make sure that top is loaded before any of the marks from the bitmap are loaded. If another

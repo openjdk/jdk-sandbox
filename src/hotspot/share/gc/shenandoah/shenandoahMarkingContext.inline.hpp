@@ -29,7 +29,7 @@
 
 #include "gc/shenandoah/shenandoahMarkingContext.hpp"
 
-#include "gc/shenandoah/shenandoahHeapRegion.hpp"
+#include "gc/shenandoah/shenandoahHeapRegion.inline.hpp"
 #include "gc/shenandoah/shenandoahMarkBitMap.inline.hpp"
 #include "logging/log.hpp"
 
@@ -112,15 +112,16 @@ inline void ShenandoahMarkingContext::capture_top_at_mark_start(ShenandoahHeapRe
   }
 
   size_t idx = r->index();
-  HeapWord* old_tams = _top_at_mark_starts_base[idx];
+  size_t range_idx = r->range_index();
+  HeapWord* old_tams = _top_at_mark_starts_base[range_idx];
   HeapWord* new_tams = r->top();
 
   assert(new_tams >= old_tams,
          "Region %zu, TAMS updates should be monotonic: " PTR_FORMAT " -> " PTR_FORMAT,
          idx, p2i(old_tams), p2i(new_tams));
-  assert((new_tams == r->bottom()) || (old_tams == r->bottom()) || (new_tams >= _top_bitmaps[idx]),
+  assert((new_tams == r->bottom()) || (old_tams == r->bottom()) || (new_tams >= _top_bitmaps[range_idx]),
          "Region %zu, top_bitmaps updates should be monotonic: " PTR_FORMAT " -> " PTR_FORMAT,
-         idx, p2i(_top_bitmaps[idx]), p2i(new_tams));
+         idx, p2i(_top_bitmaps[range_idx]), p2i(new_tams));
   /*
   assert(old_tams == r->bottom() || is_bitmap_range_within_region_clear(old_tams, new_tams),
          "Region %zu, bitmap should be clear while adjusting TAMS: " PTR_FORMAT " -> " PTR_FORMAT,
@@ -129,22 +130,22 @@ inline void ShenandoahMarkingContext::capture_top_at_mark_start(ShenandoahHeapRe
   log_debug(gc)("Capturing TAMS for %s Region %zu, was: " PTR_FORMAT ", now: " PTR_FORMAT,
                 r->affiliation_name(), idx, p2i(old_tams), p2i(new_tams));
 
-  _top_at_mark_starts_base[idx] = new_tams;
-  _top_bitmaps[idx] = new_tams;
+  _top_at_mark_starts_base[range_idx] = new_tams;
+  _top_bitmaps[range_idx] = new_tams;
 }
 
 inline void ShenandoahMarkingContext::reset_top_at_mark_start(ShenandoahHeapRegion* r) {
-  _top_at_mark_starts_base[r->index()] = r->bottom();
+  _top_at_mark_starts_base[r->range_index()] = r->bottom();
 }
 
 inline HeapWord* ShenandoahMarkingContext::top_at_mark_start(const ShenandoahHeapRegion* r) const {
-  return _top_at_mark_starts_base[r->index()];
+  return _top_at_mark_starts_base[r->range_index()];
 }
 
 inline void ShenandoahMarkingContext::reset_top_bitmap(ShenandoahHeapRegion* r) {
   assert(is_bitmap_range_within_region_clear(r->bottom(), r->end()),
          "Region %zu should have no marks in bitmap", r->index());
-  _top_bitmaps[r->index()] = r->bottom();
+  _top_bitmaps[r->range_index()] = r->bottom();
 }
 
 inline size_t ShenandoahMarkingContext::count_bits(ShenandoahMarkBitMap::bm_word_t word) const {

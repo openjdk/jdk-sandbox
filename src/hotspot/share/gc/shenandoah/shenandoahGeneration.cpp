@@ -252,9 +252,12 @@ void ShenandoahGeneration::prepare_gc() {
   if (ShenandoahCSetReuse && ShenandoahCSetAllocationForwardingTable) {
     ShenandoahHeap* heap = ShenandoahHeap::heap();
     ShenandoahCollectionSet* cset = heap->collection_set();
-    for (size_t i = 0; i < heap->num_regions(); i++) {
-      if (cset->is_in(i)) {
-        ShenandoahHeapRegion* r = heap->get_region(i);
+    const size_t cset_count = cset->count();
+    size_t seen = 0;
+    for (size_t range_idx = 0; range_idx < heap->num_ranges() && seen < cset_count; range_idx++) {
+      if (cset->is_in(range_idx)) {
+        seen++;
+        ShenandoahHeapRegion* r = heap->get_region(range_idx);
         if (cset->use_forward_table(r)) {
           r->start_fullgc();
         }

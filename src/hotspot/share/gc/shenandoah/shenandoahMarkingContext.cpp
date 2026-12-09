@@ -31,15 +31,17 @@
 
 #include "gc/shared/markBitMap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
-#include "gc/shenandoah/shenandoahMarkingContext.hpp"
+#include "gc/shenandoah/shenandoahMapper.hpp"
+#include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
+#include "runtime/atomic.hpp"
 #include "runtime/orderAccess.hpp"
 
 ShenandoahMarkingContext::ShenandoahMarkingContext(MemRegion heap_region, MemRegion bitmap_region, size_t num_regions) :
   _mark_bit_map(heap_region, bitmap_region),
-  _top_bitmaps(NEW_C_HEAP_ARRAY(HeapWord*, num_regions, mtGC)),
-  _top_at_mark_starts_base(NEW_C_HEAP_ARRAY(HeapWord*, num_regions, mtGC)),
+  _top_bitmaps(NEW_C_HEAP_ARRAY(HeapWord*, num_regions * (ShenandoahDoubleMap ? 2 : 1), mtGC)),
+  _top_at_mark_starts_base(NEW_C_HEAP_ARRAY(HeapWord*, num_regions * (ShenandoahDoubleMap ? 2 : 1), mtGC)),
   _top_at_mark_starts(_top_at_mark_starts_base -
-                      ((uintx) heap_region.start() >> ShenandoahHeapRegion::region_size_bytes_shift())) {
+                      (p2u(heap_region.start()) >> ShenandoahHeapRegion::region_size_bytes_shift())) {
 }
 
 bool ShenandoahMarkingContext::is_bitmap_clear() const {
@@ -77,23 +79,26 @@ bool ShenandoahMarkingContext::is_bitmap_range_within_region_clear(const HeapWor
 }
 
 void ShenandoahMarkingContext::initialize_top_at_mark_start(ShenandoahHeapRegion* r) {
-  size_t idx = r->index();
+  size_t range_idx = r->range_index();
   HeapWord *bottom = r->bottom();
-
-  _top_at_mark_starts_base[idx] = bottom;
-  _top_bitmaps[idx] = bottom;
-
-  log_debug(gc, mark)("SMC:initialize_top_at_mark_start for Region %zu, TAMS: " PTR_FORMAT ", TopOfBitMap: " PTR_FORMAT,
-                      r->index(), p2i(bottom), p2i(r->end()));
+  _top_at_mark_starts_base[range_idx] = bottom;
+  _top_bitmaps[range_idx] = bottom;
+  if (ShenandoahDoubleMap) {
+    const size_t num_regions = ShenandoahHeap::heap()->num_regions();
+    HeapWord* const shadow_bottom = ShenandoahMapper::to_shadow(bottom);
+    _top_at_mark_starts_base[range_idx + num_regions] = shadow_bottom;
+    _top_bitmaps[range_idx + num_regions] = shadow_bottom;
+  }
 }
 
 HeapWord* ShenandoahMarkingContext::top_bitmap(ShenandoahHeapRegion* r) {
-  return _top_bitmaps[r->index()];
+  return _top_bitmaps[r->range_index()];
 }
 
 void ShenandoahMarkingContext::clear_bitmap(ShenandoahHeapRegion* r) {
+  const size_t range_idx = r->range_index();
   HeapWord* bottom = r->bottom();
-  HeapWord* top_bitmap = _top_bitmaps[r->index()];
+  HeapWord* top_bitmap = _top_bitmaps[range_idx];
 
   // FWT evacuation marks objects beyond TAMS.
   if (r->is_cset()) {
@@ -108,10 +113,9 @@ void ShenandoahMarkingContext::clear_bitmap(ShenandoahHeapRegion* r) {
     // All bitmap writes must complete before we update top at bitmap. If these writes were reordered,
     // other threads could see stale marks above top, which is not valid.
     OrderAccess::storestore();
-    _top_bitmaps[r->index()] = bottom;
+    _top_bitmaps[range_idx] = bottom;
   }
 
   assert(is_bitmap_range_within_region_clear(bottom, r->end()),
          "Region %zu should have no marks in bitmap", r->index());
 }
-

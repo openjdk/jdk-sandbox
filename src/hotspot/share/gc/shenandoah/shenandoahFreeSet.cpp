@@ -2721,17 +2721,20 @@ void ShenandoahFreeSet::finish_cset_region_recycling() {
   size_t released_bytes   = 0;
   size_t emptied_regions  = 0;
   size_t early_recycled_allocation_regions = 0;
-  size_t num_regions = _heap->num_regions();
+  size_t num_ranges = _heap->num_ranges();
 
   // KELVIN TODO
   //  MAYBE WE CAN ITERATE OVER THE SMALLER NUMBER OF REGIONS IN THE EARLY_RECYCLED_REGIONS ARRAY.
   //  PROBABLY NOT, BECAUSE SOME CSET REGIONS MAY FAIL TO QUALIFY FOR EARLY RECYCLING.
   //  BUT WE SHOULD BE ABLE TO ITERATE OVER THE CSET.
 
-  for (size_t idx = 0; idx < num_regions; idx++) {
-    if (!cset->is_in(idx)) continue;
+  const size_t cset_count = cset->count();
+  size_t seen = 0;
+  for (size_t range_idx = 0; range_idx < num_ranges && seen < cset_count; range_idx++) {
+    if (!cset->is_in(range_idx)) continue;
+    seen++;
 
-    ShenandoahHeapRegion* r = _heap->get_region(idx);
+    ShenandoahHeapRegion* r = _heap->get_region(range_idx);
     if (!cset->is_reusable(r)) continue;
 
     finish_recycle_of_one_cset_region(r, released_regions, released_bytes, emptied_regions, early_recycled_allocation_regions);

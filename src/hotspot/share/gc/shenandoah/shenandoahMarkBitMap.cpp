@@ -31,9 +31,11 @@
 
 ShenandoahMarkBitMap::ShenandoahMarkBitMap(MemRegion heap, MemRegion storage) :
   _shift(LogMinObjAlignment),
-  _covered(heap),
+  _covered(ShenandoahDoubleMap
+           ? MemRegion(heap.start(), heap.word_size() * 2)
+           : heap),
   _map((BitMap::bm_word_t*) storage.start()),
-  _size((heap.word_size() * 2) >> _shift) {
+  _size((_covered.word_size() * 2) >> _shift) {
 }
 
 size_t ShenandoahMarkBitMap::compute_size(size_t heap_size) {

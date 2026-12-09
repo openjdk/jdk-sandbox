@@ -36,6 +36,7 @@
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.hpp"
 #include "gc/shenandoah/shenandoahHeapRegionClosures.hpp"
+#include "gc/shenandoah/shenandoahMapper.hpp"
 #include "gc/shenandoah/shenandoahInitLogger.hpp"
 #include "gc/shenandoah/shenandoahMemoryPool.hpp"
 #include "gc/shenandoah/shenandoahMonitoringSupport.hpp"
@@ -263,9 +264,12 @@ void ShenandoahGenerationalHeap::plan_early_reuse() {
   ReuseEstimate* const estimates = NEW_RESOURCE_ARRAY(ReuseEstimate, cset->count());
 
   size_t n = 0;
-  for (size_t idx = 0; idx < num_regions() && n < cset->count(); idx++) {
-    if (cset->is_in(idx)) {
-      ShenandoahHeapRegion* const r = get_region(idx);
+  const size_t cset_count = cset->count();
+  size_t seen = 0;
+  for (size_t range_idx = 0; range_idx < num_ranges() && seen < cset_count; range_idx++) {
+    if (cset->is_in(range_idx)) {
+      seen++;
+      ShenandoahHeapRegion* const r = get_region(range_idx);
       if (cset->is_reuse_eligible(r)) {
         estimates[n]._region = r;
         n++;

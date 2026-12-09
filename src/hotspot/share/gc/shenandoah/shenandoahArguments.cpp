@@ -34,6 +34,7 @@
 #include "gc/shenandoah/shenandoahGenerationalHeap.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.hpp"
+#include "runtime/arguments.hpp"
 #include "runtime/globals_extension.hpp"
 #include "runtime/java.hpp"
 #include "utilities/defaultStream.hpp"
@@ -194,6 +195,22 @@ void ShenandoahArguments::initialize() {
     }
     FLAG_SET_ERGO(ShenandoahCSetAllocationForwardingTable, true);
   }
+#ifdef LINUX
+  if (ShenandoahDoubleMap) {
+    if (!ShenandoahCSetAllocationForwardingTable && !FLAG_IS_DEFAULT(ShenandoahCSetAllocationForwardingTable)) {
+      vm_exit_during_initialization("ShenandoahDoubleMap requires ShenandoahCSetAllocationForwardingTable");
+    }
+    if (AllocateHeapAt != nullptr) {
+      vm_exit_during_initialization("ShenandoahDoubleMap is not compatible with -XX:AllocateHeapAt.");
+    }
+    if (UseLargePages && !UseTransparentHugePages) {
+      vm_exit_during_initialization("ShenandoahDoubleMap is not compatible with explicit large pages.");
+    }
+    FLAG_SET_ERGO(ShenandoahCSetAllocationForwardingTable, true);
+  }
+#else
+  UNSUPPORTED_OPTION(ShenandoahDoubleMap);
+#endif
 
   if (ShenandoahMomentaryAllocRateSampleWindow > ShenandoahRecentAllocRateSampleWindow
     || ShenandoahRecentAllocRateSampleWindow > ShenandoahAllocRateSampleWindow) {
@@ -213,6 +230,15 @@ void ShenandoahArguments::initialize() {
     // as the single oop field.
     log_warning(gc)("Shenandoah disables compressed oops to avoid breaking with Valhalla");
     FLAG_SET_ERGO(UseCompressedOops, false);
+  }
+
+  if (ShenandoahDoubleMap && UseCompressedOops) {
+    const size_t reserved = (size_t) MaxHeapSize << 1;
+    if (reserved > OopEncodingHeapMax - os::vm_page_size()) {
+      log_info(gc, init)("Shenandoah disables compressed oops: ShenandoahDoubleMap reservation (%zu) "
+                         "exceeds the compressed oops encoding range", reserved);
+      FLAG_SET_ERGO(UseCompressedOops, false);
+    }
   }
 #endif
 

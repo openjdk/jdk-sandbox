@@ -43,6 +43,7 @@ class ShenandoahCSetMap {
   CSetState*      _cset_map;
   // Bias cset map's base address for fast test if an oop is in cset
   CSetState*      _biased_cset_map;
+  size_t          _shadow_idx_base;
 
   char* cset_map() const {
     return reinterpret_cast<char*>(_cset_map);
@@ -50,13 +51,14 @@ class ShenandoahCSetMap {
   char* biased_cset_map() const {
     return reinterpret_cast<char*>(_biased_cset_map);
   }
-  ShenandoahCSetMap(size_t region_size_bytes_shift, char* map, char* heap_base) :
+  ShenandoahCSetMap(size_t region_size_bytes_shift, char* map, char* heap_base, size_t shadow_idx_base) :
     _region_size_bytes_shift(region_size_bytes_shift),
     _cset_map(reinterpret_cast<CSetState*>(map + ((uintx)heap_base >> region_size_bytes_shift))),
-    _biased_cset_map(reinterpret_cast<CSetState*>(map)) {}
+    _biased_cset_map(reinterpret_cast<CSetState*>(map)),
+    _shadow_idx_base(shadow_idx_base) {}
 
 public:
-  ShenandoahCSetMap() : _region_size_bytes_shift(0), _cset_map(nullptr), _biased_cset_map(nullptr) {}
+  ShenandoahCSetMap() : _region_size_bytes_shift(0), _cset_map(nullptr), _biased_cset_map(nullptr), _shadow_idx_base(0) {}
 
   inline CSetState cset_state(const ShenandoahHeapRegion* region) const;
   inline CSetState cset_state(size_t region_idx)            const;

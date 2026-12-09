@@ -350,6 +350,10 @@
           "adjustment. Lower values make adjustments faster, at the "       \
           "expense of higher perf overhead. Time is in milliseconds.")      \
                                                                             \
+  product(bool, ShenandoahDoubleMap, false, DIAGNOSTIC,                     \
+          "Double-map the heap with a shared mapping on Linux. Do not "     \
+          "combine with -XX:+UseLargePages.")                               \
+                                                                            \
   product(bool, ShenandoahVerify, false, DIAGNOSTIC,                        \
           "Enable internal verification. This would catch many GC bugs, "   \
           "but it would also stall the collector during the verification, " \

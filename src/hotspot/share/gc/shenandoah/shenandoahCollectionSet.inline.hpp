@@ -35,7 +35,7 @@
 #include "gc/shenandoah/shenandoahHeapRegion.inline.hpp"
 
 bool ShenandoahCollectionSet::is_in(size_t region_idx) const {
-  assert(region_idx < _heap->num_regions(), "Sanity");
+  assert(region_idx < _heap->num_ranges(), "Sanity");
   return _cset_map.is_in(region_idx);
 }
 

@@ -32,6 +32,7 @@
 #include "gc/shenandoah/shenandoahGenerationalHeap.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.hpp"
+#include "gc/shenandoah/shenandoahMapper.inline.hpp"
 #include "gc/shenandoah/shenandoahOldGeneration.hpp"
 #include "logging/log.hpp"
 
@@ -163,7 +164,10 @@ inline HeapWord* ShenandoahHeapRegion::get_update_watermark() const {
 }
 
 inline void ShenandoahHeapRegion::set_update_watermark(HeapWord* w) {
-  assert(bottom() <= w && w <= top(), "within bounds");
+  assert((bottom() <= w) &&
+         (ShenandoahHeap::heap()->collection_set()->is_reusable(this)
+            ? (w <= alt_top())
+            : (w <= top())), "within bounds");
   _update_watermark.release_store(w);
 }
 

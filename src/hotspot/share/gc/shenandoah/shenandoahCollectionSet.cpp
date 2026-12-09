@@ -32,6 +32,7 @@
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegionSet.hpp"
+#include "gc/shenandoah/shenandoahMapper.inline.hpp"
 #include "gc/shenandoah/shenandoahUtils.hpp"
 #include "nmt/memTracker.hpp"
 #include "runtime/atomicAccess.hpp"
@@ -39,8 +40,10 @@
 
 ShenandoahCollectionSet::ShenandoahCollectionSet(ShenandoahHeap* heap, ReservedSpace space, char* heap_base) :
   _map_size(heap->num_regions()),
+  _map_view_size(heap->num_regions() +
+                 (ShenandoahMapper::shadow_offset() >> ShenandoahHeapRegion::region_size_bytes_shift())),
   _map_space(space),
-  _cset_map(ShenandoahHeapRegion::region_size_bytes_shift(), _map_space.base(), heap_base),
+  _cset_map(ShenandoahHeapRegion::region_size_bytes_shift(), _map_space.base(), heap_base, _map_view_size - _map_size),
   _heap(heap),
   _has_old_regions(false),
   _garbage(0),
@@ -73,7 +76,7 @@ ShenandoahCollectionSet::ShenandoahCollectionSet(ShenandoahHeap* heap, ReservedS
   if (!_map_space.special()) {
     // Commit entire pages that cover the heap cset map.
     char* bot_addr = align_down(_cset_map.cset_map(), page_size);
-    char* top_addr = align_up(_cset_map.cset_map() + _map_size, page_size);
+    char* top_addr = align_up(_cset_map.cset_map() + _map_view_size, page_size);
     os::commit_memory_or_exit(bot_addr, pointer_delta(top_addr, bot_addr, 1), false,
                               "Unable to commit collection set bitmap: heap");
 
@@ -84,7 +87,7 @@ ShenandoahCollectionSet::ShenandoahCollectionSet(ShenandoahHeap* heap, ReservedS
     }
   }
 
-  Copy::zero_to_bytes(_cset_map.cset_map(), _map_size);
+  Copy::zero_to_bytes(_cset_map.cset_map(), _map_view_size);
   Copy::zero_to_bytes(_cset_map.biased_cset_map(), page_size);
 }
 
@@ -94,7 +97,7 @@ void ShenandoahCollectionSet::add_region(ShenandoahHeapRegion* r) {
   assert(!is_in(r), "Already in collection set");
   assert(!r->is_humongous(), "Only add regular regions to the collection set");
 
-  _cset_map._cset_map[r->index()] = CSetState::IN_CSET;
+  _cset_map._cset_map[r->range_index()] = CSetState::IN_CSET;
   size_t live    = r->get_live_data_bytes();
   size_t garbage = r->garbage();
   size_t free    = r->free();
@@ -128,15 +131,18 @@ void ShenandoahCollectionSet::switch_to_reuse_forwarding() {
     state = CSetState::REUSABLE_MARKWORD;
   }
   ShenandoahHeap* heap = ShenandoahHeap::heap();
-  size_t num_regions = heap->num_regions();
-  for (size_t idx = 0; idx < num_regions; idx++) {
-    if (!is_in(idx)) {
+  const size_t num_ranges = heap->num_ranges();
+  const size_t cset_count = count();
+  size_t seen = 0;
+  for (size_t range_idx = 0; range_idx < num_ranges && seen < cset_count; range_idx++) {
+    if (!is_in(range_idx)) {
       continue;
     }
-    ShenandoahHeapRegion* r = heap->get_region(idx);
+    seen++;
+    ShenandoahHeapRegion* r = heap->get_region(range_idx);
     const bool is_reuse_prepared = r->top() == r->bottom();
     if (is_reuse_prepared) {
-      AtomicAccess::store(&_cset_map._cset_map[idx], state);
+      AtomicAccess::store(&_cset_map._cset_map[range_idx], state);
     }
   }
 }
@@ -145,12 +151,12 @@ void ShenandoahCollectionSet::optimize_reused_forwarding(size_t start_index, siz
   if (ShenandoahCSetAllocationForwardingTable && ShenandoahPruneFWTCollisionChains &&
       !ShenandoahConsolidatedForwardingTables) {
     ShenandoahHeap* heap = ShenandoahHeap::heap();
-    size_t num_regions = heap->num_regions();
-    for (size_t idx = start_index; idx < num_regions; idx += stride) {
-      if (!is_in(idx)) {
+    size_t num_ranges = heap->num_ranges();
+    for (size_t range_idx = start_index; range_idx < num_ranges; range_idx += stride) {
+      if (!is_in(range_idx)) {
         continue;
       }
-      ShenandoahHeapRegion* r = heap->get_region(idx);
+      ShenandoahHeapRegion* r = heap->get_region(range_idx);
       if (use_forward_table(r)) {
         r->forwarding_table().prune_collision_chains();
       }
@@ -170,7 +176,7 @@ void ShenandoahCollectionSet::remove_region(ShenandoahHeapRegion* r) {
 void ShenandoahCollectionSet::clear() {
   assert(ShenandoahSafepoint::is_at_shenandoah_safepoint(), "Must be at a safepoint");
 
-  Copy::zero_to_bytes(_cset_map._cset_map, _map_size);
+  Copy::zero_to_bytes(_cset_map._cset_map, _map_view_size);
   _planned_for_reuse.clear();
   _planned_for_carrier.clear();
 
@@ -203,19 +209,19 @@ ShenandoahHeapRegion* ShenandoahCollectionSet::claim_next() {
   // a few regions. In this case, it is more constructive to check for is_in
   // before hitting the (potentially contended) atomic index.
 
-  size_t max = _heap->num_regions();
+  size_t max = _heap->num_ranges();
   size_t old = _current_index.load_relaxed();
 
-  for (size_t index = old; index < max; index++) {
-    if (is_in(index)) {
-      size_t cur = _current_index.compare_exchange(old, index + 1, memory_order_relaxed);
+  for (size_t range_idx = old; range_idx < max; range_idx++) {
+    if (is_in(range_idx)) {
+      size_t cur = _current_index.compare_exchange(old, range_idx + 1, memory_order_relaxed);
       assert(cur >= old, "Always move forward");
       if (cur == old) {
         // Successfully moved the claim index, this is our region.
-        return _heap->get_region(index);
+        return _heap->get_region(range_idx);
       } else {
         // Somebody else moved the claim index, restart from there.
-        index = cur - 1; // adjust for loop post-increment
+        range_idx = cur - 1; // adjust for loop post-increment
         old = cur;
       }
     }
@@ -227,11 +233,11 @@ ShenandoahHeapRegion* ShenandoahCollectionSet::next() {
   assert(ShenandoahSafepoint::is_at_shenandoah_safepoint(), "Must be at a safepoint");
   assert(Thread::current()->is_VM_thread(), "Must be VMThread");
 
-  size_t max = _heap->num_regions();
-  for (size_t index = _current_index.load_relaxed(); index < max; index++) {
-    if (is_in(index)) {
-      _current_index.store_relaxed(index + 1);
-      return _heap->get_region(index);
+  size_t max = _heap->num_ranges();
+  for (size_t range_idx = _current_index.load_relaxed(); range_idx < max; range_idx++) {
+    if (is_in(range_idx)) {
+      _current_index.store_relaxed(range_idx + 1);
+      return _heap->get_region(range_idx);
     }
   }
 
@@ -245,14 +251,15 @@ void ShenandoahCollectionSet::print_on(outputStream* out) const {
                 byte_size_in_proper_unit(live()),    proper_unit_for_byte_size(live()),
                 byte_size_in_proper_unit(used()),    proper_unit_for_byte_size(used()));
 
-  DEBUG_ONLY(size_t regions = 0;)
-  for (size_t index = 0; index < _heap->num_regions(); index ++) {
-    if (is_in(index)) {
-      _heap->get_region(index)->print_on(out);
-      DEBUG_ONLY(regions ++;)
+  const size_t cset_count = count();
+  size_t seen = 0;
+  for (size_t range_idx = 0; range_idx < _heap->num_ranges() && seen < cset_count; range_idx++) {
+    if (is_in(range_idx)) {
+      _heap->get_region(range_idx)->print_on(out);
+      seen++;
     }
   }
-  assert(regions == count(), "Must match");
+  assert(seen == cset_count, "Must match");
 }
 
 void ShenandoahCollectionSet::summarize(size_t total_garbage, size_t immediate_garbage, size_t immediate_regions) const {
