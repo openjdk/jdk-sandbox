@@ -27,11 +27,24 @@
 
 #include "gc/shenandoah/shenandoahMapper.hpp"
 
+inline HeapWord* ShenandoahMapper::view_base(const void* canonical_base, size_t range_offset) {
+  return (HeapWord*) ((uintptr_t) canonical_base + range_offset);
+}
+
+inline HeapWord* ShenandoahMapper::flip(HeapWord* addr, size_t cur_range_offset) {
+  const size_t shadow_words = _shadow_offset / HeapWordSize;
+  return (cur_range_offset == 0) ? addr + shadow_words : addr - shadow_words;
+}
+
 #ifdef ASSERT
 inline HeapWord* ShenandoahMapper::canonicalize(const void* addr) {
   return ((uintptr_t) addr >= (uintptr_t) _shadow_base)
              ? (HeapWord*) ((uintptr_t) addr - _shadow_offset)
              : (HeapWord*) addr;
+}
+
+inline bool ShenandoahMapper::in_build_color(const void* addr, const void* region_base, size_t region_size_bytes) {
+  return (((uintptr_t) addr - (uintptr_t) region_base)) < region_size_bytes;
 }
 #endif
 

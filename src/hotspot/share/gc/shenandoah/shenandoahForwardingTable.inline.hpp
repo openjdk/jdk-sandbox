@@ -25,6 +25,7 @@
 #define SHARE_GC_SHENANDOAH_SHENANDOAHFORWARDINGTABLE_INLINE_HPP
 
 #include "gc/shenandoah/shenandoahForwardingTable.hpp"
+#include "gc/shenandoah/shenandoahMapper.inline.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 
 #include "utilities/align.hpp"
@@ -106,9 +107,14 @@ inline void ShenandoahEarlyRecycleInfo<use_forward_table>::probe_of(void* salt, 
 template <bool use_forward_table>
 template <class Entry, bool b, typename>
 HeapWord* ShenandoahEarlyRecycleInfo<use_forward_table>::forwardee(HeapWord* const original) const {
-  if (!_u._fwt._fullgc_fixup && !_ctx->is_marked_ignore_tams(original)) {
+  const bool double_mapped = ShenandoahDoubleMap;
+  if (!double_mapped && !_u._fwt._fullgc_fixup && !_ctx->is_marked_ignore_tams(original)) {
     return original;
   }
+  HeapWord* const region_base = _u._fwt._build_region_base;
+  assert(!double_mapped || ShenandoahMapper::in_build_color(original, region_base, ShenandoahHeapRegion::region_size_bytes()),
+         "ShenandoahDoubleMap: wrong color reference " PTR_FORMAT " reached table forwardee in region %zu",
+         p2i(original), _region->index());
   uint32_t start_index, stride;
   Entry* table = reinterpret_cast<Entry*>(_u._fwt._table);
   void* const salt = table;
@@ -121,7 +127,6 @@ HeapWord* ShenandoahEarlyRecycleInfo<use_forward_table>::forwardee(HeapWord* con
   // If we see an update value of max_collision_depth, we also need to see the updated values of all original/forwardee pairs.
   OrderAccess::loadload();
 
-  HeapWord* const region_base = _region->bottom();
   while (table[index].is_used()) {
     probes++;
     // A mark word is considered used because it has non-zero value.  A mark word will not match original because:
@@ -167,6 +172,10 @@ HeapWord* ShenandoahEarlyRecycleInfo<use_forward_table>::forwardee(HeapWord* con
   assert(ShenandoahHeap::heap()->is_full_gc_in_progress() || !table[index].is_used() || (probes >= max_required_probes),
          "FWT probe miss for marked obj " PTR_FORMAT " region=%zu, probes: %u, max_required: %zu, is_used? %s",
          p2i(original), _region->index(), probes, max_required_probes, table[index].is_used()? "true": "false");
+
+  assert(!double_mapped || _u._fwt._fullgc_fixup,
+         "ShenandoahDoubleMap: build color reference " PTR_FORMAT " in region %zu found no forwarding entry",
+         p2i(original), _region->index());
   return original;
 }
 
@@ -181,8 +190,8 @@ template <class Entry, bool b, typename>
 inline uint32_t ShenandoahEarlyRecycleInfo<use_forward_table>::prune_collision_chain(HeapWord* original, HeapWord* forwardee) {
   uint32_t start_index, stride;
   Entry* table = reinterpret_cast<Entry*>(_u._fwt._table);
-  void* const salt = table;
-  HeapWord* const region_base = _region->bottom();
+  void* const salt = table;  // mirrors build time salt
+  HeapWord* const region_base = _u._fwt._build_region_base;
   probe_of(salt, _u._fwt._num_entries, original, start_index, stride);
   uint32_t collision_chain_depth = 0;
   uint32_t index = start_index;

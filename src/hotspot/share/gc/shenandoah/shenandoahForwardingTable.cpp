@@ -25,6 +25,7 @@
 #include "gc/shenandoah/shenandoahForwardingTable.inline.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.hpp"
+#include "gc/shenandoah/shenandoahMapper.inline.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "memory/resourceArea.hpp"
@@ -320,6 +321,7 @@ bool ShenandoahEarlyRecycleInfo<use_forward_table>::initialize(fwt_build& build)
     desc._table = table_start;
     desc._num_entries = prime_entries;
     desc._max_required_probes = 0;
+    desc._build_region_base = ShenandoahMapper::view_base(_region->real_bottom(), _region->backing_offset());
     build._num_actual = 0;
     build._num_live = unusable_entries;
     build._complete = true;
@@ -456,14 +458,13 @@ void ShenandoahEarlyRecycleInfo<use_forward_table>::fill_forwardings(fwt_build& 
     HeapWord* _region_base;
     BitMap&         _used;
     fwt_build&      _build;
-    HeapWord* const _fwt_start;
     size_t    const _region_idx;
 
     public:
     FillForwardingsClosure(ShenandoahEarlyRecycleInfo& fwt, BitMap& used,
                            fwt_build& build, size_t region_idx)
         : _fwt(fwt), _region_base(fwt.region()->bottom()), _used(used), _build(build),
-          _fwt_start(reinterpret_cast<HeapWord*>(build._desc._table)), _region_idx(region_idx) {}
+          _region_idx(region_idx) {}
 
     void do_object(oop obj) {
       HeapWord* original = cast_from_oop<HeapWord*>(obj);
@@ -473,7 +474,9 @@ void ShenandoahEarlyRecycleInfo<use_forward_table>::fill_forwardings(fwt_build& 
         assert(ShenandoahHeap::heap()->is_in(cast_to_oop(forwardee)),
                "FWT fill: forwardee " PTR_FORMAT " for original " PTR_FORMAT " region=%zu is outside heap",
                p2i(forwardee), p2i(original), _region_idx);
-      } else if (_fwt_start != nullptr && (original < _fwt_start || original >= _build._hi)) {
+      } else if (_build._desc._table != nullptr &&
+                 (original < _build._hi - _build._desc._num_entries * (sizeof(Entry) / sizeof(HeapWord*)) ||
+                  original >= _build._hi)) {
         log_warning(gc)("FWT fill: body object " PTR_FORMAT " region=%zu is self-forwarded (not evacuated)",
                         p2i(original), _region_idx);
       }
@@ -570,6 +573,11 @@ bool ShenandoahEarlyRecycleInfo<use_forward_table>::build(uint32_t num_entries) 
     ResourceMark rm;
     ResourceBitMap used(build._desc._num_entries);
     set_marked_entries_used<Entry>(build, used);
+    if (ShenandoahDoubleMap && !ShenandoahConsolidatedForwardingTables) {
+      // Build in-region table in flipped range.
+      HeapWord* const table = reinterpret_cast<HeapWord*>(build._desc._table);
+      build._desc._table = ShenandoahMapper::flip(table, _region->backing_offset());
+    }
     fill_forwardings<Entry>(build, used);
     if (!build._complete) {
       log_debug(gc)("Forwarding table abandoned for region %zu: probe chain reached %u "
@@ -607,7 +615,7 @@ template <bool use_forward_table>
 template<class Entry, bool b, typename>
 void ShenandoahEarlyRecycleInfo<use_forward_table>::prune_collision_chains() {
   Entry* table = reinterpret_cast<Entry*>(_u._fwt._table);
-  HeapWord* const region_base = _region->bottom();
+  HeapWord* const region_base = _u._fwt._build_region_base;
   uint32_t total_pruned_collisions = 0;
   uint32_t max_pruned_collisions = 0;
   for (size_t index = 0; index < _u._fwt._num_entries; index++) {
@@ -724,6 +732,9 @@ size_t ShenandoahEarlyRecycleInfo<use_forward_table>::estimate_reusable_words(si
       size_t const table_words = (size_t) ((double) slots_words / (1.0 - density));
       body_span = region_words > table_words ? region_words - table_words : 0;
     }
+  }
+  if (ShenandoahDoubleMap) {
+    return body_span;
   }
   return (size_t) ((double) body_span * (1.0 - density));
 }

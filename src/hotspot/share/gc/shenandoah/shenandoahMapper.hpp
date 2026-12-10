@@ -42,10 +42,17 @@ class ShenandoahMapper : public AllStatic {
   static void   uncommit_heap(char* addr, size_t size);
 
   static size_t shadow_offset() { return _shadow_offset; }
+  static constexpr size_t real_offset() { return 0; }
   static HeapWord* to_shadow(HeapWord* real_addr) { return real_addr + (_shadow_offset / HeapWordSize); }
+  static inline HeapWord* view_base(const void* canonical_base, size_t range_offset);
+
+  // Current color info lets flip both top and bottom.
+  static inline HeapWord* flip(HeapWord* addr, size_t cur_range_offset);
 
 #ifdef ASSERT
+  // For inclusive addreses the range offset can be calculated.
   static inline HeapWord* canonicalize(const void* addr);
+  static inline bool      in_build_color(const void* addr, const void* region_base, size_t region_size_bytes);
 #endif
 };
 

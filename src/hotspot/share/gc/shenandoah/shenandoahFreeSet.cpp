@@ -1672,6 +1672,7 @@ HeapWord* ShenandoahFreeSet::allocate_contiguous(ShenandoahAllocRequest& req, bo
       assert(i == beg || _heap->get_region(i - 1)->index() + 1 == r->index(), "Should be contiguous");
       r->try_recycle_under_lock();
       assert(r->is_empty(), "Should be empty");
+      assert(r->is_canonical_range(), "empty region must be in the real range");
       r->set_affiliation(req.affiliation());
       if (i == beg) {
         r->make_humongous_start();
@@ -1697,6 +1698,7 @@ HeapWord* ShenandoahFreeSet::allocate_contiguous(ShenandoahAllocRequest& req, bo
       assert(i == beg || _heap->get_region(i - 1)->index() + 1 == r->index(), "Should be contiguous");
       r->try_recycle_under_lock();
       assert(r->is_empty(), "Should be empty");
+      assert(r->is_canonical_range(), "empty region must be in the real range");
       r->set_affiliation(req.affiliation());
       r->make_regular_allocation(req.affiliation());
       if ((i == end) && (used_words_in_last_region > 0)) {
@@ -3733,12 +3735,21 @@ void ShenandoahFreeSet::insert_retired_region(ShenandoahHeapRegion* r) {
 }
 
 size_t ShenandoahFreeSet::scan_reuse_gap(ShenandoahHeapRegion* r, HeapWord* from, size_t floor) {
-  ShenandoahMarkingContext* ctx = _heap->marking_context();
   HeapWord* const limit = r->alloc_end();
   HeapWord* p = from;
   if (p < r->top()) {
     p = r->top();
   }
+  if (ShenandoahDoubleMap) {
+    size_t const gap = align_down(size_t(limit - p), (size_t) MinObjAlignment);
+    if (gap >= floor) {
+      r->set_reuse_gap(p, gap);
+      return gap;
+    }
+    r->set_reuse_gap(limit, 0);
+    return 0;
+  }
+  ShenandoahMarkingContext* ctx = _heap->marking_context();
   size_t largest_gap = 0;
   while (p < limit) {
     HeapWord* const end = ctx->get_next_marked_addr_ignore_tams(p, limit);

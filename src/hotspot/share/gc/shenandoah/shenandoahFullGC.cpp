@@ -519,7 +519,8 @@ void ShenandoahFullGC::calculate_target_humongous_objects() {
   log_debug(gc)("Full GC calculating target humongous objects from end %zu", to_end);
   for (size_t c = heap->num_regions(); c > 0; c--) {
     ShenandoahHeapRegion *r = heap->get_region(c - 1);
-    if (r->is_humongous_continuation() || (r->alt_top() == r->bottom())) {
+    if (r->is_humongous_continuation() ||
+        (r->alt_top() == r->bottom() && r->is_canonical_range())) {
       // To-region candidate: record this, and continue scan
       to_begin = r->index();
       continue;
@@ -564,6 +565,10 @@ public:
       r->make_committed_bypass();
     }
     assert (r->is_committed(), "only committed regions in heap now, see region %zu", r->index());
+
+    if (r->top() == r->bottom() && !r->is_canonical_range()) {
+      r->reset_backing();
+    }
 
     // Record current region occupancy: this communicates empty regions are free
     // to the rest of Full GC code.
@@ -1049,6 +1054,14 @@ void ShenandoahFullGC::compact_humongous_objects() {
       assert(r->is_stw_move_allowed(), "Region %zu should be movable", r->index());
 
       log_debug(gc)("Full GC compaction moves humongous object from region %zu to region %zu", old_start, new_start);
+
+#ifdef ASSERT
+      for (size_t c = new_start; c <= new_end; c++) {
+        assert(heap->get_region(c)->is_canonical_range(),
+               "Full GC humongous destination region %zu must be in the real range", c);
+      }
+#endif
+
       Copy::aligned_conjoint_words(r->bottom(), heap->get_region(new_start)->bottom(), words_size);
       ContinuationGCSupport::relativize_stack_chunk(cast_to_oop<HeapWord*>(r->bottom()));
 

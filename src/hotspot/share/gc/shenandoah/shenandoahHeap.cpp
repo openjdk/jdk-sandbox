@@ -1519,6 +1519,10 @@ void ShenandoahHeap::finish_region_evacuation(ShenandoahHeapRegion* r, size_t nu
     if (can_reuse) {
       r->set_alt_top(r->top());
       r->set_top(r->bottom());
+      if (ShenandoahDoubleMap) {
+        old_generation()->card_scan()->mark_range_as_clean(r->bottom(), ShenandoahHeapRegion::region_size_words());
+        r->repaint();
+      }
       OrderAccess::fence();
     }
   }

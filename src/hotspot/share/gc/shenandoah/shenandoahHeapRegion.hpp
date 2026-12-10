@@ -34,6 +34,7 @@
 #include "gc/shenandoah/shenandoahAsserts.hpp"
 #include "gc/shenandoah/shenandoahForwardingTable.hpp"
 #include "gc/shenandoah/shenandoahHeap.hpp"
+#include "gc/shenandoah/shenandoahMapper.hpp"
 #include "gc/shenandoah/shenandoahPadding.hpp"
 #include "runtime/atomic.hpp"
 #include "shenandoahForwardingTable.hpp"
@@ -174,6 +175,9 @@ private:
   void recycle_internal();
 
 public:
+  // ShenandoahDoubleMap: flip address range (view) real<->shadow.
+  void repaint();
+
   static int region_states_num() {
     return _REGION_STATES_NUM;
   }
@@ -250,6 +254,7 @@ private:
   uint32_t const _index;
   HeapWord* _bottom;
   HeapWord* _end;
+  HeapWord* const _real_bottom;
 
   // Rarely updated fields
   HeapWord* _alt_top;
@@ -312,6 +317,10 @@ private:
 
 public:
   ShenandoahHeapRegion(HeapWord* start, size_t index, bool committed);
+
+  // ShenandoahDoubleMap: set address range (view).
+  void set_backing(size_t range_offset);
+  void reset_backing();
 
   // Absolute minimums and maximums we should not ever break.
   static const size_t MIN_NUM_REGIONS = 10;
@@ -520,6 +529,12 @@ public:
   void set_alt_top(HeapWord* v) { _alt_top = v;    }
 
   HeapWord* bottom() const      { return _bottom;  }
+  HeapWord* real_bottom() const { return _real_bottom; }
+  size_t backing_offset() const {
+    return (_range_index == _index) ? ShenandoahMapper::real_offset() : ShenandoahMapper::shadow_offset();
+  }
+
+  bool is_canonical_range() const { return _range_index == _index; }
   HeapWord* end() const         { return _end;     }
   // Allocation limit: fwt start if present and in-region, else end().
   HeapWord* alloc_end() const {

@@ -168,7 +168,12 @@ void ShenandoahCollectionSet::remove_region(ShenandoahHeapRegion* r) {
   shenandoah_assert_heaplocked();
   assert(is_reusable(r), "only recycled regions may be removed individually");
   // Clear atomically so barriers immediately stop forwarding through the table.
-  AtomicAccess::store(&_cset_map._cset_map[r->index()], CSetState::NOT_IN_CSET);
+  size_t const idx = r->index();
+  size_t const base = _cset_map._shadow_idx_base;
+  AtomicAccess::store(&_cset_map._cset_map[idx], CSetState::NOT_IN_CSET);
+  if (base != 0) {
+    AtomicAccess::store(&_cset_map._cset_map[idx + base], CSetState::NOT_IN_CSET);
+  }
   assert(_region_count > 0, "region count underflow");
   _region_count--;
 }

@@ -225,6 +225,7 @@ class alignas(CACHE_LINE_SIZE_IN_BYTES) ShenandoahEarlyRecycleInfo {
     uint32_t _num_entries;
     uint32_t _max_required_probes;
     bool _fullgc_fixup;
+    HeapWord* _build_region_base;
   };
   struct fwt_build {
     fwt_info _desc;

@@ -28,11 +28,12 @@
 #include "gc/shared/space.hpp"
 #include "gc/shared/tlab_globals.hpp"
 #include "gc/shenandoah/shenandoahCardTable.hpp"
+#include "gc/shenandoah/shenandoahCollectionSet.inline.hpp"
 #include "gc/shenandoah/shenandoahFreeSet.hpp"
 #include "gc/shenandoah/shenandoahGeneration.hpp"
 #include "gc/shenandoah/shenandoahHeap.inline.hpp"
 #include "gc/shenandoah/shenandoahHeapRegion.hpp"
-#include "gc/shenandoah/shenandoahMapper.hpp"
+#include "gc/shenandoah/shenandoahMapper.inline.hpp"
 #include "gc/shenandoah/shenandoahMarkingContext.inline.hpp"
 #include "gc/shenandoah/shenandoahOldGeneration.hpp"
 #include "gc/shenandoah/shenandoahScanRemembered.inline.hpp"
@@ -64,6 +65,7 @@ ShenandoahHeapRegion::ShenandoahHeapRegion(HeapWord* start, size_t index, bool c
   _index(index),
   _bottom(start),
   _end(start + RegionSizeWords),
+  _real_bottom(start),
   _alt_top(nullptr),
   _empty_time(os::elapsedTime()),
   _top_before_promoted(nullptr),
@@ -104,6 +106,40 @@ void ShenandoahHeapRegion::report_illegal_transition(const char *method) {
   ss.print("Illegal region state transition from \"%s\", at %s\n  ", region_state_to_string(state()), method);
   print_on(&ss);
   fatal("%s", ss.freeze());
+}
+
+void ShenandoahHeapRegion::set_backing(size_t range_offset) {
+  _range_index = _index + (range_offset >> region_size_bytes_shift());
+  _bottom = ShenandoahMapper::view_base(_real_bottom, range_offset);
+  _end    = _bottom + RegionSizeWords;
+  _top                = _bottom;
+  _top_at_evac_start  = _bottom;
+  clear_live_data();
+  reset_alloc_metadata();
+  _mixed_candidate_garbage_words = 0;
+  ShenandoahHeap::heap()->marking_context()->reset_top_at_mark_start(this);
+  set_needs_bitmap_reset();
+  set_update_watermark(_bottom);
+}
+
+void ShenandoahHeapRegion::reset_backing() {
+  set_backing(ShenandoahMapper::real_offset());
+}
+
+void ShenandoahHeapRegion::repaint() {
+  const size_t new_offset = backing_offset() ^ ShenandoahMapper::shadow_offset();
+  if (alt_top() != nullptr) {
+    set_alt_top(ShenandoahMapper::flip(alt_top(), backing_offset()));
+  }
+  set_backing(new_offset);
+#ifdef ASSERT
+  ShenandoahScanRemembered* const card_scan = ShenandoahHeap::heap()->old_generation()->card_scan();
+  for (HeapWord* addr = bottom(); addr < end(); addr += CardTable::card_size_in_words()) {
+    assert(!card_scan->is_write_card_dirty(addr),
+           "ShenandoahDoubleMap: dirty card for flipped range, region %zu addr " PTR_FORMAT,
+           index(), p2i(addr));
+  }
+#endif
 }
 
 void ShenandoahHeapRegion::make_regular_allocation(ShenandoahAffiliation affiliation) {
@@ -433,6 +469,10 @@ void ShenandoahHeapRegion::make_empty() {
   CENSUS_NOISE(clear_youth();)
   switch (state()) {
     case _trash:
+      // Empty regions stay in color 0.
+      if (ShenandoahDoubleMap) {
+        reset_backing();
+      }
       set_state(_empty_committed);
       _empty_time = os::elapsedTime();
       return;

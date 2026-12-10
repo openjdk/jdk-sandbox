@@ -594,8 +594,13 @@ private:
     // KELVIN HACK: if this works, let's find a better mechanism to avoid strcmp
     if (_heap->collection_set()->is_reusable(r) &&
         (!strcmp(_phase, "Before Updating References") || !strcmp(_phase, "Before Full GC"))) {
-      verify(r, _heap->marking_context()->top_at_mark_start(r) <= r->alt_top(),
-             "Complete TAMS should not be larger than top");
+      if (ShenandoahDoubleMap) {
+        verify(r, _heap->marking_context()->top_at_mark_start(r) == r->bottom(),
+               "ShenandoahDoubleMap: repainted reusable region TAMS must equal bottom");
+      } else {
+        verify(r, _heap->marking_context()->top_at_mark_start(r) <= r->alt_top(),
+               "Complete TAMS should not be larger than top");
+      }
     } else {
       verify(r, _heap->marking_context()->top_at_mark_start(r) <= r->top(),
              "Complete TAMS should not be larger than top");
