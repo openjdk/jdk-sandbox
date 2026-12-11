@@ -290,7 +290,7 @@ void ShenandoahHeapRegion::make_cset() {
   }
 }
 
-// Called when a collection set region is made available for mutator allocations.
+// Called when a collection set region is made available for evacuation or mutator allocations.
 template <bool has_fwd_table>
 void ShenandoahHeapRegion::recycle_early(bool reuse_body) {
   // This region is in the cset and evacuation is over. There's no need for a heap lock.
@@ -300,8 +300,7 @@ void ShenandoahHeapRegion::recycle_early(bool reuse_body) {
       reset_age();
       CENSUS_NOISE(clear_youth();)
       _empty_time = os::elapsedTime();
-
-      reset();
+      reset_early<has_fwd_table>();
       if (reuse_body) {
 #ifdef USE_SENTINELS
         _u._fwd_table.install_sentinels();
@@ -674,11 +673,12 @@ ShenandoahHeapRegion* ShenandoahHeapRegion::humongous_start_region() const {
   return r;
 }
 
-void ShenandoahHeapRegion::reset() {
+template <bool has_fwd_table>
+void ShenandoahHeapRegion::reset_early() {
   ShenandoahHeap* heap = ShenandoahHeap::heap();
 
-  HeapWord* const allocatable_end = (was_early_recycled_with_fwd_table())? alloc_end<true>(): end();
-  HeapWord* const mangle_end = MIN2(top(), allocatable_end);
+  HeapWord* const allocatable_end = has_fwd_table? alloc_end<true>(): end();
+  HeapWord* const mangle_end = has_fwd_table? MIN2(top(), allocatable_end): bottom();
   _top_at_evac_start = _bottom;
   _mixed_candidate_garbage_words = 0;
   set_top(bottom());
@@ -688,6 +688,24 @@ void ShenandoahHeapRegion::reset() {
   set_update_watermark(bottom());
   clear_has_self_forwards();
 
+  if (ZapUnusedHeapArea) {
+    SpaceMangler::mangle_region(MemRegion(bottom(), mangle_end));
+  }
+}
+
+void ShenandoahHeapRegion::reset() {
+  ShenandoahHeap* heap = ShenandoahHeap::heap();
+
+  HeapWord* const allocatable_end = end();
+  HeapWord* const mangle_end = MIN2(top(), allocatable_end);
+  _top_at_evac_start = _bottom;
+  _mixed_candidate_garbage_words = 0;
+  set_top(bottom());
+  clear_live_data();
+  reset_alloc_metadata();
+  heap->marking_context()->reset_top_at_mark_start(this);
+  set_update_watermark(bottom());
+  clear_has_self_forwards();
   if (ZapUnusedHeapArea) {
     SpaceMangler::mangle_region(MemRegion(bottom(), mangle_end));
   }

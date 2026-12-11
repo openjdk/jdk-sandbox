@@ -1461,14 +1461,14 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
     assert(cset->get_map_state(r->index()) == CSetState::IN_CSET, "Leave cset state alone when we abandon");
     return false;
   } else {
+    r->set_no_fwt_mark_words((uint32_t) num_forwardings);
     bool can_reuse = r->prepare_reuse_no_table();
     if (can_reuse) {
-      r->set_no_fwt_mark_words((uint32_t) num_forwardings);
 #define KELVIN_BODY
 #ifdef KELVIN_BODY
       log_info(gc)("finish_no_table_region_evacuation() is calling set_reserved_body_words() on region %zu", r->index());
 #endif
-      r->set_reserved_body_words(r->get_expected_forwardings());
+      r->set_reserved_body_words(num_forwardings);
       // Publish the reserve before we drop top to bottom so a concurrent allocator can't see a stale zero reserve.
       OrderAccess::storestore();
 

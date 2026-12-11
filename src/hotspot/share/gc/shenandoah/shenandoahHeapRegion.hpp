@@ -171,6 +171,7 @@ private:
 
   void report_illegal_transition(const char* method);
   void reset();
+  template <bool has_fwd_table> void reset_early();
   void recycle_internal();
 
 public:
