@@ -68,8 +68,6 @@ ShenandoahHeapRegion::ShenandoahHeapRegion(HeapWord* start, size_t index, bool c
   _top_at_evac_start(start),
   _state(committed ? _empty_committed : _empty_uncommitted),
   _top(start),
-  _reuse_gap_start(nullptr),
-  _reuse_gap_end(nullptr),
   _tlab_allocs(0),
   _gclab_allocs(0),
   _plab_allocs(0),
@@ -82,7 +80,7 @@ ShenandoahHeapRegion::ShenandoahHeapRegion(HeapWord* start, size_t index, bool c
   _youth(0),
 #endif // SHENANDOAH_CENSUS_NOISE
   _needs_bitmap_reset(false),
-  _early_recycled(false),
+  _early_recycled(0),
   _reserved_body_words(0),
   _u{ ShenandoahEarlyRecycleInfo<true>(this) } {
   assert(Universe::on_page_boundary(_bottom) && Universe::on_page_boundary(_end),
@@ -292,11 +290,10 @@ void ShenandoahHeapRegion::make_cset() {
   }
 }
 
-// Called when a collection set region is made available for mutator allocations at the start of update refs.
+// Called when a collection set region is made available for mutator allocations.
+template <bool has_fwd_table>
 void ShenandoahHeapRegion::recycle_early(bool reuse_body) {
-  // We need the lock because we are going to change top(), TAMS, update water mark, etc.
-  // These variables only change under lock.
-  shenandoah_assert_heaplocked();
+  // This region is in the cset and evacuation is over. There's no need for a heap lock.
   switch (state()) {
     case _cset:
       // Bits of make_trash().
@@ -309,7 +306,11 @@ void ShenandoahHeapRegion::recycle_early(bool reuse_body) {
 #ifdef USE_SENTINELS
         _u._fwd_table.install_sentinels();
 #endif
-        _early_recycled = true;
+        if (has_fwd_table) {
+          _early_recycled = _EARLY_RECYCLED_WITH_FWT;
+        } else {
+          _early_recycled = _EARLY_RECYCLED_WITHOUT_FWT;
+        }
       }
       return;
     default:
@@ -341,9 +342,12 @@ void ShenandoahHeapRegion::make_regular_from_cset() {
 
 void ShenandoahHeapRegion::teardown_reuse_state() {
   _reserved_body_words = 0;
+#ifdef KELVIN_DEPRECATE
+  // Don't ask about forwarding_table_start() for regions recycled without forward table.
   if (forwarding_table_start() == nullptr && !was_early_recycled()) {
     return;
   }
+#endif
   // Nothing to empty:
   // - recycled regions keep their live mutator objects in [bottom, top) with the
   //   dead table above top (never read, overwritten on reuse);
@@ -353,28 +357,24 @@ void ShenandoahHeapRegion::teardown_reuse_state() {
     // Full GC slide source: empty it so it ends up identical to a recycled region.
     reset();
   }
-  if (ZapUnusedHeapArea) {
-    SpaceMangler::mangle_region(MemRegion(alloc_end(), end()));
-  }
-  _u._fwd_table.reset();
-  _early_recycled = false;
-}
 
-#ifdef KELVIN_DEPRECATE
-// KELVIN COPIED SET_RESERVED_BODY_WORDS INTO SHENANDOAHHEAP::FINISH_NO_TABLE_REGION_EVACUATION()
+  if (was_early_recycled_with_fwd_table()) {
+    if (ZapUnusedHeapArea) {
+      SpaceMangler::mangle_region(MemRegion(alloc_end<true>(), end()));
+    }
+    _u._fwd_table.reset();
+  }
+  _early_recycled = 0;
+}
 
 bool ShenandoahHeapRegion::prepare_reuse_no_table() {
   uintx const max_density = ShenandoahCSetReuseMaxDensityPercent;
-  if (max_density != 100 && (num_forwardings * 100 > region_size_words() * max_density)) {
+  if (max_density != 100 && (get_mark_words<false>() * 100 > region_size_words() * max_density)) {
     return false;
   }
-  set_reserved_body_words(get_expected_forwardings());
-  // Publish the reserve before finish_region_evacuation drops top to bottom,
-  //  so a concurrent allocator can't see a stale zero reserve.
-  OrderAccess::storestore();
+  recycle_early<false>(true);
   return true;
 }
-#endif
 
 bool ShenandoahHeapRegion::prepare_reuse_forwarding() {
 #ifdef KELVIN_DEPRECATE
@@ -677,12 +677,11 @@ ShenandoahHeapRegion* ShenandoahHeapRegion::humongous_start_region() const {
 void ShenandoahHeapRegion::reset() {
   ShenandoahHeap* heap = ShenandoahHeap::heap();
 
-  HeapWord* const mangle_end = MIN2(top(), alloc_end());
+  HeapWord* const allocatable_end = (was_early_recycled_with_fwd_table())? alloc_end<true>(): end();
+  HeapWord* const mangle_end = MIN2(top(), allocatable_end);
   _top_at_evac_start = _bottom;
   _mixed_candidate_garbage_words = 0;
   set_top(bottom());
-  _reuse_gap_start = nullptr;
-  _reuse_gap_end = nullptr;
   clear_live_data();
   reset_alloc_metadata();
   heap->marking_context()->reset_top_at_mark_start(this);
@@ -984,3 +983,8 @@ void ShenandoahHeapRegion::decrement_humongous_waste() {
     heap->free_set()->decrease_humongous_waste_for_regular_bypass(this, waste_bytes);
   }
 }
+
+// The non-in-lined definitions above need to be explicitly instantiated or they will fail to link.
+
+template void ShenandoahHeapRegion::recycle_early<false>(bool);
+template void ShenandoahHeapRegion::recycle_early<true>(bool);

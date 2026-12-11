@@ -899,7 +899,7 @@ void ShenandoahEarlyRecycleInfo<use_forward_table>::install_sentinels() {
     write_at_originals<FwdTableEntry>(ShenandoahHeap::in_fwt_sentinel, bottom, fwt_start);
   }
 }
-#else
+#endif    // USE_SENTINELS is disabled
 
 #ifdef DMITRY_BUILD
 // KELVIN THINKS WE CAN DEPRECATE ADD_MARKS_ABOVE_TAMS().  NOT
@@ -943,7 +943,7 @@ size_t ShenandoahEarlyRecycleInfo<use_forward_table>::estimate_reusable_words(si
   }
   return (size_t) ((double) body_span * (1.0 - density));
 }
-#endif
+#endif  // DMITRY_BUILD is disabled
 
 // The non-in-lined definitions above need to be explicitly instantiated or they will fail to link.
 
@@ -961,5 +961,5 @@ template uint32_t ShenandoahEarlyRecycleInfo<true>::compute_entries<CompactFwdTa
 template uint32_t ShenandoahEarlyRecycleInfo<true>::compute_entries<FwdTableEntry, true, void>(uint32_t, bool);
 
 
-#endif
+
 

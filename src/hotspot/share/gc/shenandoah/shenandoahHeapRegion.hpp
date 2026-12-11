@@ -189,6 +189,7 @@ public:
   void make_pinned();
   void make_unpinned();
   void make_cset();
+  template <bool has_fwd_table>
   void recycle_early(bool reuse_body);
   void finish_recycle_early();
   void make_regular_from_cset();
@@ -265,11 +266,6 @@ private:
   // Frequently updated fields
   HeapWord* _top;
 
-  // Early reuse gap cursor. Clean gap recorded by the TLAB estimator and carve.
-  // nullptr = cursor unknown, rescan on next carve.
-  HeapWord* _reuse_gap_start;
-  HeapWord* _reuse_gap_end;
-
   size_t _tlab_allocs;
   size_t _gclab_allocs;
   size_t _plab_allocs;
@@ -296,7 +292,9 @@ private:
   bool _needs_bitmap_reset;
 
   // Not every reusable region is early recycled.
-  bool _early_recycled;
+  static const unsigned char _EARLY_RECYCLED_WITH_FWT = 0x01;
+  static const unsigned char _EARLY_RECYCLED_WITHOUT_FWT = 0x02;
+  unsigned char _early_recycled;
 
   // KELVIN TODO: _reserved_body_words should be part of _u._notbl_info, but take care to handle the transition from 
   // _u._fwd_table to _u._notbl_info, because we start out storing this info as _u._fwd_table.
@@ -327,20 +325,14 @@ public:
     _u._notbl_info.set_mark_words(num_forwarded);
   }
 
-  void set_consumed_mark_words(uint32_t consumed_words) {
-    _u._notbl_info.set_consumed_mark_words(consumed_words);
+  template <bool b, typename = std::enable_if_t<b == true>>
+  HeapWord* get_next_conflict() {
+    return _u._fwd_table.get_next_conflict();
   }
 
-  void set_next_no_fwt_conflict(HeapWord* conflict) {
-    _u._notbl_info.set_next_conflict(conflict);
-  }
-
-  void set_density_at_most_recent_sift(float density) {
-    return _u._notbl_info.set_density_at_most_recent_sift(density);
-  }
-
-  float get_density_at_most_recent_sift() {
-    return _u._notbl_info.get_density_at_most_recent_sift();
+  template <bool b, typename = std::enable_if_t<b == true>>
+  void set_next_conflict(HeapWord* conflict) {
+    _u._fwd_table.set_next_conflict<true>(conflict);
   }
 
   void set_expected_forwardings(uint32_t num_forwarded) {
@@ -353,6 +345,10 @@ public:
 
   void set_fwt_entries(uint32_t num_entries) {
     _u._fwd_table.set_num_entries(num_entries);
+  }
+
+  void set_next_conflict(HeapWord* conflict) {
+    _u._fwd_table.set_next_conflict(conflict);
   }
 
   uint32_t get_fwt_entries() {
@@ -565,9 +561,22 @@ public:
   HeapWord* end() const         { return _end;     }
 
   // Allocation limit: fwt start if present, else end().
+  template <bool has_fwd_table>
   HeapWord* alloc_end() const {
-    HeapWord* fwt = forwarding_table_start();
-    return (fwt != nullptr) ? align_down(fwt, MinObjAlignmentInBytes) : _end;
+    if (has_fwd_table) {
+      return align_down(forwarding_table_start(), MinObjAlignmentInBytes);
+    } else {
+      return _end;
+    }
+  }
+
+  template <bool has_fwd_table>
+  uint32_t get_mark_words() {
+    if (has_fwd_table) {
+      return _u._fwd_table.get_mark_words();
+    } else {
+      return _u._notbl_info.get_mark_words();
+    }
   }
 
   ShenandoahEarlyRecycleStatus get_early_recycle_status() {
@@ -589,19 +598,37 @@ public:
   size_t used() const           { return byte_size(bottom(), top()); }
   size_t used_before_promote() const { return byte_size(bottom(), get_top_before_promote()); }
   size_t free() const           { return byte_size(top(),    end()); }
-  // Allocatable free space, capped at alloc_end(); top may exceed alloc_end() during evacuation.
-  size_t alloc_free() const {
-    HeapWord* limit = alloc_end();
+
+  template <bool has_fwd_table>
+  size_t early_recycled_alloc_free() const {
+    HeapWord* limit = alloc_end<has_fwd_table>();
     HeapWord* t     = top();
     size_t allowed  = (limit > t) ? byte_size(t, limit) : 0;
-    size_t reserved = _reserved_body_words * HeapWordSize;
+    size_t reserved = (has_fwd_table)? 0: _reserved_body_words * HeapWordSize;
     return (allowed > reserved) ? allowed - reserved : 0;
   }
-  // Bytes reserved in early reused CSet regions.
-  size_t reserved_bytes() const {
-    size_t body_room = (alloc_end() > top()) ? byte_size(top(), alloc_end()) : 0;
-    return byte_size(alloc_end(), end()) + MIN2(_reserved_body_words * HeapWordSize, body_room);
+
+  // Allocatable free space, capped at alloc_end(); top may exceed alloc_end() during evacuation.
+  size_t alloc_free() const {
+    HeapWord* limit = end();
+    HeapWord* t     = top();
+    size_t allowed  = (limit > t) ? byte_size(t, limit) : 0;
+    return allowed;
   }
+  // Bytes reserved in early reused CSet regions.
+  template <bool has_fwd_table>
+  size_t reserved_bytes() const {
+    if (has_fwd_table) {
+      return byte_size(alloc_end<true>(), end());
+    } else {
+      // KELVIN TODO: reserved_bytes() is too conservative.  Why are we adding body_room to the reserved?
+      // This memory is not reserved.  if KELVIN is wrong about this, fix up recycle_during_evacuation(), which
+      // does not account byte_size(top(), alloc_end()) as part of reserves.
+      size_t body_room = (alloc_end<false>() > top()) ? byte_size(top(), alloc_end<false>()) : 0;
+      return byte_size(alloc_end<false>(), end()) + MIN2(_reserved_body_words * HeapWordSize, body_room);
+    }
+  }
+  template <bool has_fwd_table>
   size_t used_with_reserve() const {
     // KELVIN TODO:
     //  1. used_with_reserve() is only appropriate for no-table recycling because it reserves memory for every markword,
@@ -614,15 +641,23 @@ public:
     // TODO: confirm the above.  search for set_reserved_body_words(). Maybe this is called differently for forward-table
     //       regions...
 
-
 #undef KELVIN_DEBUG_RESERVE
 #ifdef KELVIN_DEBUG_RESERVE
-    log_info(gc)("used_with_reserve(region %zu) is top-bottom: %zu plus _reserved_body: %zu (in bytes)",
-                 index(), (top() - bottom()) * HeapWordSize, _reserved_body_words * HeapWordSize);
+    if (has_fwd_table) {
+      log_info(gc)("used_with_reserve(region %zu) is top-bottom: %zu plus _reserved_bytes: %zu",
+                   index(), (top() - bottom()) * HeapWordSize, reserved_bytes<true>());
+    } else {
+      log_info(gc)("used_with_reserve(region %zu) is top-bottom: %zu plus _reserved_body: %zu (in bytes)",
+                   index(), (top() - bottom()) * HeapWordSize, _reserved_body_words * HeapWordSize);
+    }
 #endif
-    return used() + reserved_bytes();
+    return used() + reserved_bytes<has_fwd_table>();
   }
-  void set_reserved_body_words(size_t w) { _reserved_body_words = w; }
+  void set_reserved_body_words(size_t w) {
+    assert(was_early_recycled_without_fwd_table(), "Precondition");
+    // KELVIN todo: _reserved_body_words should be part of the no-table unions.
+    _reserved_body_words = w;
+  }
 
   // Does this region contain this address?
   bool contains(HeapWord* p) const {
@@ -678,7 +713,15 @@ public:
   }
 
   inline bool was_early_recycled() const {
-    return _early_recycled;
+    return (_early_recycled != 0);
+  }
+
+  inline bool was_early_recycled_with_fwd_table() const {
+    return (_early_recycled == _EARLY_RECYCLED_WITH_FWT);
+  }
+
+  inline bool was_early_recycled_without_fwd_table() const {
+    return (_early_recycled == _EARLY_RECYCLED_WITHOUT_FWT);
   }
 
   size_t estimate_reuse();
@@ -687,9 +730,17 @@ public:
     _u._fwd_table.start_fullgc();
   }
 
-  inline HeapWord* reuse_gap_start() const { return _reuse_gap_start; }
-  inline HeapWord* reuse_gap_end()   const { return _reuse_gap_end; }
-  inline void set_reuse_gap(HeapWord* start, size_t size) { _reuse_gap_start = start; _reuse_gap_end = start + size; }
+  // kelvin todo: these cache-gap methods don't care about entry.
+  // Fix the templates definitions so we don't have to provide a bogus parameter.
+  inline HeapWord* reuse_gap_start() const { return _u._notbl_info.reuse_gap_start<FwdTableEntry>(); }
+  inline HeapWord* reuse_gap_end()   const {
+    return _u._notbl_info.reuse_gap_start<FwdTableEntry>() + _u._notbl_info.reuse_gap_size<FwdTableEntry>();
+  }
+  inline uint32_t  reuse_gap_size()  const { return _u._notbl_info.reuse_gap_size<FwdTableEntry>(); }
+  inline void set_reuse_gap(HeapWord* start, uint32_t size) {
+    _u._notbl_info.set_reuse_gap_start<FwdTableEntry>(start);
+    _u._notbl_info.set_reuse_gap_size<FwdTableEntry>(size);
+  }
 
   bool build_forwarding_table() {
     if (ShenandoahEarlyRecycleInfo<true>::use_compact()) {

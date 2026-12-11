@@ -216,34 +216,22 @@ class alignas(CACHE_LINE_SIZE_IN_BYTES) ShenandoahEarlyRecycleInfo {
   // The _status field below consumes 1 byte
 
   struct no_fwt_info {
-    // No-fwt allocatable regions are sorted by mark-word density. We prefer to allocate in regions that have low mark-word
-    // density as allocations are easier with fewer conflicts.  As allocations are made, mark words may be "consumed" (or
-    // skipped over) by the allocations, changing the density of available memory above top.
-    // Occasionally, we resift the allocatable no-fwt regions to reprioritize allocations from the no-fwt allocatable
-    // regions.
+    // No-fwt allocatable regions are sorted by gap size, with first entry of the no-table heap representing the region
+    // with the largest available gap.
+    HeapWord* _reuse_gap_start;
+    uint32_t _reuse_gap_words;
 
-    // What is the next marked word above current _region->top()?
-    HeapWord* _next_marked_cursor;
-
-    // _density_at_most_recent_sift initially holds the density computed at final mark. Its value is updated
-    // each time we re-sort the no-fwt regions into allocation priority order.  _density is computed as
-    // (evacuated_objects - _consumed_mark_words) / (_region->end() - _region->top())
-    float _density_at_most_recent_sift;
     // _evacuated_objects is initialized at mark, based on how many total objects were marked. By the time we early recycle
-    // this region, all of these objects will have been evacuaetd.
+    // this region, all of these objects will have been evacuated.
     uint32_t _evacuated_objects;
-    // This is initialized to zero at final mark, is updated following each allocation to represent the number of mark word
-    // spanned by the waste associated with the allocation.
-    uint32_t _consumed_mark_words;
   };
   struct fwt_info {
     void* _table;
-    // uint32_t _num_entries in forwarding table has max value 2^32 == 4M.  Since each entry consumes at least 8 bytes,
-    // this is sufficient to consume an entire region of size 32M. This matches the Shenandoah definition of MAX_REGION_SIZE.
-    // Note that G1 GC has a larger maximum region size, 512 MB. Even that can be supported with a uint32_t forward table size.
-    // In that configuration, each entry in the forward table consumes 16 bytes, so the maximum forward table would by 64M,
-    // representing 12.5% of the region size. Generally, we would not want to try to forward more than approximately 10% of
-    // a heap region's content, especially for such large heap regions.
+    HeapWord* _next_conflict;  // for more compact representation, use uint32_t HeapWordSize offset from start of region
+    // uint32_t _num_entries in forwarding table has max value 2^32 == 4G.  Since each entry consumes at least 8 bytes,
+    // this is much more than required to span an entire region of size 32M (Shenandoah's MAX_REGION_SIZE).
+    // Note that G1 GC has a larger maximum region size, 512 MB. That also is easily spanned by 32-bit unsigned
+    // num_entries.
     uint32_t _num_entries;
     uint32_t _max_required_probes;
     uint32_t _num_expected_forwardings;
@@ -252,14 +240,14 @@ class alignas(CACHE_LINE_SIZE_IN_BYTES) ShenandoahEarlyRecycleInfo {
 #ifdef POSSIBLE_FUTURE
   // fwt_build is instantiated  locally during construction of fwt.  It is not stored in the heap region.
   struct fwt_build {
-    fwt_info _desc;            // values to be copied into ShenandoahEarlyRecycleInfo after construction
-    ShenandoahHeapRegion* _carrier;  // The carrier region holds the forward table for this region, I think
+    fwt_info _desc;                        // values to be copied into ShenandoahEarlyRecycleInfo after construction
+    ShenandoahHeapRegion* _carrier;        // The carrier region holds the forward table for this region, or nullptr?
     HeapWord* _lo;
     HeapWord* _hi;
-    uint32_t _num_expected;    // expected forewarded entries
-    uint32_t _num_actual;      // actual number of forwarded entries
-    uint32_t _num_live;        // num_live is mark-word conflicts in table
-    bool _complete;            // true iff we have successfully constructed the forward table
+    uint32_t _num_expected_forwardings;   // expected forwarded entries
+    uint32_t _num_actual;                 // actual number of forwarded entries
+    uint32_t _num_live;                   // num_live is mark-word conflicts in table
+    bool _complete;                       // true iff we have successfully constructed the forward table
   };
 #endif
   union {
@@ -319,7 +307,6 @@ class alignas(CACHE_LINE_SIZE_IN_BYTES) ShenandoahEarlyRecycleInfo {
 #endif
   template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == false>>
   void log_no_tbl_stats() const;
-
   template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == true>>
   void verify_forwardings() PRODUCT_RETURN;
 
@@ -336,13 +323,13 @@ public:
       _u._fwt._table = nullptr;
       _u._fwt._num_entries = 0;
       _u._fwt._max_required_probes = 0;
+      _u._fwt._num_expected_forwardings = 0;
       _u._fwt._fullgc_fixup = false;
       _status.store_relaxed(ShenandoahEarlyRecycleStatus::Planned_FWT);
     } else {
-      _u._no_fwt._next_marked_cursor = nullptr;
-      _u._no_fwt._density_at_most_recent_sift = 0.0;
       _u._no_fwt._evacuated_objects = 0;
-      _u._no_fwt._consumed_mark_words = 0;
+      _u._no_fwt._reuse_gap_start = nullptr;
+      _u._no_fwt._reuse_gap_words = 0;
       _status.store_relaxed(ShenandoahEarlyRecycleStatus::Planned_NO_FWT);
     }
   }
@@ -364,29 +351,48 @@ public:
     }
   }
 
+
+  template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == false>>
+  void set_reuse_gap_start(HeapWord* gap_start) {
+    _u._no_fwt._reuse_gap_start = gap_start;
+  }
+
+  template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == false>>
+  void set_reuse_gap_size(uint32_t gap_size) {
+    _u._no_fwt._reuse_gap_words = gap_size;
+  }
+
+  template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == false>>
+  HeapWord* reuse_gap_start() const {
+    return _u._no_fwt._reuse_gap_start;
+  }
+
+  template <class Entry, bool b = use_forward_table, typename = std::enable_if_t<b == false>>
+  uint32_t reuse_gap_size() const {
+    return _u._no_fwt._reuse_gap_words;
+  }
+
   template <bool b = use_forward_table, typename = std::enable_if_t<b == false>>
   void set_mark_words(uint32_t num_forwarded) {
     _u._no_fwt._evacuated_objects = num_forwarded;
   }
 
-  template <bool b = use_forward_table, typename = std::enable_if_t<b == false>>
-  void set_density_at_most_recent_sift(float density) {
-    _u._no_fwt._density_at_most_recent_sift = density;
+  uint32_t get_mark_words() {
+    if (use_forward_table) {
+      return _u._fwt._num_expected_forwardings;
+    } else {
+      return _u._no_fwt._evacuated_objects;
+    }
   }
 
-  template <bool b = use_forward_table, typename = std::enable_if_t<b == false>>
-  float get_density_at_most_recent_sift() {
-    return _u._no_fwt._density_at_most_recent_sift;
-  }
-
-  template <bool b = use_forward_table, typename = std::enable_if_t<b == false>>
-  void set_consumed_mark_words(uint32_t consumed_mark_words) {
-    _u._no_fwt._consumed_mark_words = consumed_mark_words;
-  }
-
-  template <bool b = use_forward_table, typename = std::enable_if_t<b == false>>
+  template <bool b = use_forward_table, typename = std::enable_if_t<b == true>>
   void set_next_conflict(HeapWord* conflict) {
-    _u._no_fwt._next_marked_cursor = conflict;
+    _u._fwt._next_conflict = conflict;
+  }
+
+  template <bool b = use_forward_table, typename = std::enable_if_t<b == true>>
+  HeapWord* get_next_conflict() {
+    return _u._fwt._next_conflict;
   }
 
   template <bool b = use_forward_table, typename = std::enable_if_t<b == true>>

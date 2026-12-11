@@ -690,7 +690,7 @@ inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_all
           _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
           if (_claimed_for_old != nullptr) {
             _old_top = _claimed_for_old->top();
-            _old_alloc_end = _claimed_for_old->alloc_end();
+            _old_alloc_end = _claimed_for_old->alloc_end<true>();
             _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
           } else {
             _abandon_old_early_recycle_evacs = true;
@@ -741,7 +741,7 @@ HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_i
           _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
           if (_claimed_for_survivors != nullptr) {
             _survivor_top = _claimed_for_survivors->top();
-            _survivor_alloc_end = _claimed_for_survivors->alloc_end();
+            _survivor_alloc_end = _claimed_for_survivors->alloc_end<true>();
             _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
           } else {
             _abandon_survivor_early_recycle_evacs = true;

@@ -49,11 +49,12 @@ HeapWord* ShenandoahPartitionAllocator<PARTITION>::allocate(ShenandoahAllocReque
     }
   }
 
-  bool boundary_changed = false;
-  size_t min_req_words = req.is_lab_alloc() ? req.min_size() : req.size();
-  const bool prefer_lazy_early_recycling = !ShenandoahCSetAllocationForwardingTable;
+  const bool recycle_early_with_fwd_table = ShenandoahCSetAllocationForwardingTable;
+  const bool allocating_from_early_recycled = _free_set->allocating_from_early_recycled_regions();
   if constexpr (PARTITION == ShenandoahFreeSetPartitionId::Mutator) {
-    if (!prefer_lazy_early_recycling && !req.is_lab_alloc() && _free_set->allocating_from_early_recycled_regions()) {
+    // When possible, prefer to do shared allocations from early recycled memory so that free-set memory can preserved
+    // for TLAB allocations.  Short-circuit evaluation attempts to 
+    if (!req.is_lab_alloc() && allocating_from_early_recycled && recycle_early_with_fwd_table) {
       HeapWord* result = _free_set->try_allocate_shared_from_early_recycled(req);
       if (result != nullptr) {
         in_new_region = false;
@@ -62,30 +63,34 @@ HeapWord* ShenandoahPartitionAllocator<PARTITION>::allocate(ShenandoahAllocReque
     }
   }
 
+  bool boundary_changed = false;
+  size_t min_req_words = req.is_lab_alloc() ? req.min_size() : req.size();
   // Fast path: try the cached alloc region first.
-  if (_alloc_region != nullptr) {
-    constexpr ShenandoahAffiliation affiliation =
-      (PARTITION == ShenandoahFreeSetPartitionId::OldCollector) ? OLD_GENERATION : YOUNG_GENERATION;
-    assert(!_alloc_region->is_trash() && _alloc_region->affiliation() == affiliation &&
-           _free_set->membership(_alloc_region->index()) == PARTITION,
-           "Cached alloc region %zu must remain a non-trash member of this partition until the free set is rebuilt",
-           _alloc_region->index());
-    HeapWord* result = nullptr;
-    size_t ac_words = _alloc_region->alloc_free() >> LogHeapWordSize;
-    // A region is only ever cached while it has at least PLAB::min_size of capacity, and its
-    // free space shrinks only via allocate_in (which retires and clears it below that threshold).
-    // So the cached alloc region always has usable capacity here: use it when it can satisfy this
-    // request, otherwise keep it cached for a smaller future request and fall through.
-    assert(ac_words >= PLAB::min_size(),
-           "Cached alloc region %zu must keep at least PLAB::min_size capacity, has %zu words",
-           _alloc_region->index(), ac_words);
-    if (ac_words >= min_req_words) {
-      result = allocate_in(_alloc_region, req, boundary_changed);
-    }
-    if (result != nullptr) {
-      in_new_region = false;
-      _free_set->notify_allocation(PARTITION, false, boundary_changed);
-      return result;
+  if constexpr (PARTITION == ShenandoahFreeSetPartitionId::Mutator) {
+    if (_alloc_region != nullptr) {
+      constexpr ShenandoahAffiliation affiliation =
+        (PARTITION == ShenandoahFreeSetPartitionId::OldCollector) ? OLD_GENERATION : YOUNG_GENERATION;
+      assert(!_alloc_region->is_trash() && _alloc_region->affiliation() == affiliation &&
+             _free_set->membership(_alloc_region->index()) == PARTITION,
+             "Cached alloc region %zu must remain a non-trash member of this partition until the free set is rebuilt",
+             _alloc_region->index());
+      HeapWord* result = nullptr;
+      size_t ac_words = _alloc_region->alloc_free() >> LogHeapWordSize;
+      // A region is only ever cached while it has at least PLAB::min_size of capacity, and its
+      // free space shrinks only via allocate_in (which retires and clears it below that threshold).
+      // So the cached alloc region always has usable capacity here: use it when it can satisfy this
+      // request, otherwise keep it cached for a smaller future request and fall through.
+      assert(ac_words >= PLAB::min_size(),
+             "Cached alloc region %zu must keep at least PLAB::min_size capacity, has %zu words",
+             _alloc_region->index(), ac_words);
+      if (ac_words >= min_req_words) {
+        result = allocate_in(_alloc_region, req, boundary_changed);
+      }
+      if (result != nullptr) {
+        in_new_region = false;
+        _free_set->notify_allocation(PARTITION, false, boundary_changed);
+        return result;
+      }
     }
   }
 
@@ -101,29 +106,37 @@ HeapWord* ShenandoahPartitionAllocator<PARTITION>::allocate(ShenandoahAllocReque
       }
     }
   }
-
   if (r != nullptr) {
     HeapWord* result = allocate_in(r, req, boundary_changed);
-    if (in_new_region) {
-      _free_set->mark_region_used(PARTITION);
-      boundary_changed = true;
+    if (result != nullptr) {
+      if (in_new_region) {
+        _free_set->mark_region_used(PARTITION);
+        boundary_changed = true;
+      }
+      _free_set->notify_allocation(PARTITION, in_new_region, boundary_changed);
+      return result;
     }
-    _free_set->notify_allocation(PARTITION, in_new_region, boundary_changed);
-    return result;
   }
 
+  // FreeSet allocation failed.  Try early-recycled allocation from fwd-table regions.
   if constexpr (PARTITION == ShenandoahFreeSetPartitionId::Mutator) {
-    if (_free_set->allocating_from_early_recycled_regions()) {
-      HeapWord* result;
-      if (prefer_lazy_early_recycling) {
-        result = req.is_lab_alloc()
-          ? _free_set->try_allocate_lab_from_early_recycled(req)
-          : _free_set->try_allocate_shared_from_early_recycled(req);
-      } else if (req.is_lab_alloc()) {
+    HeapWord* result = nullptr;
+    if (allocating_from_early_recycled) {
+      if (recycle_early_with_fwd_table && req.is_lab_alloc()) {
         result = _free_set->try_allocate_lab_from_early_recycled(req);
-      } else {
-        result = nullptr;
       }
+      // Else, this is shared alloc: we already tried above and failed to allocate shared from early_recycled,
+    }
+    if (result != nullptr) {
+      in_new_region = false;
+      return result;
+    }
+  }
+
+  // Last resort: try to allocate from no-table early-recycled region.
+  if constexpr (PARTITION == ShenandoahFreeSetPartitionId::Mutator) {
+    if (allocating_from_early_recycled) {
+      HeapWord* result = _free_set->try_allocate_from_no_table_early_recycled(req);
       if (result != nullptr) {
         in_new_region = false;
         return result;

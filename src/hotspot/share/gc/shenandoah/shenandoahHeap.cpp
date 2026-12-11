@@ -1421,7 +1421,6 @@ oop ShenandoahHeap::try_evacuate_object(oop p, Thread* thread, ShenandoahHeapReg
 bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, uint32_t num_forwardings) {
   ShenandoahCollectionSet* cset = collection_set();
 
-
   if (r->is_pinned() || r->was_promoted_in_place() || r->has_self_forwards()) {
     r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
     assert(cset->get_map_state(r->index()) == CSetState::IN_CSET, "Leave cset state alone when we abandon");
@@ -1462,97 +1461,33 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
     assert(cset->get_map_state(r->index()) == CSetState::IN_CSET, "Leave cset state alone when we abandon");
     return false;
   } else {
-
-    // TODO: Dmitry suggests that we use max-allocatable-gap and average-nearest-neighbor metrics to prioritize
-    // no-table allocations. Specifically, give preference to allocating from no-fwd-table regions that have largest
-    // max-allocatable-gap.
-
-    // Google "average-nearest-neighbor computation of density" tells me:
-    //  1. Do (observed mean distance): average of the shortest distance between each point and its nearest neighbor
-    //  2. De (expected mean distance): average distance expected if points were randomly distributed across the same area,
-    //        calculated as De = 0.5 / square-root(N/A), where N is number of points and A is area.
-    // Nearest neighbor index (ANN Ratio) is Do / De
-    //  ANN < 1: pattern is clustered (points are closer together than random)
-    //  ANN > 1: pattern is dispersed (points are more spread out than random) - not sure we'll ever see this in our
-    //           2-dimensional constrained space.
-    //  ANN = 0: pattern is completely random
-
-    // I believe we want to prioritize no-FWT allocation from regions that have "large available" memory (end - top) and 
-    // have low ANN value (meaning high clusterring).  We prefer clustering of mark words because that results in larger gaps
-    // between objects.
-
-    // Can we recompute ANN incrementally?  I think so:
-    //  1. At finish_no_table_region_evacution(), calculate:
-    //     a. TM: total marked objects, TD: total nearest distances for all marked objects, and Do: TD / TM
-    //     b. A: heap_region_size_words, and De: TM / heap_region_size_words
-    //     c. ANN = Do / De
-    //  2. Each time we allocate from this region, we recalculate:
-    //     a. A = region->end() - region->top() (after allocation)
-    //     b. TM -= number of marked_words consumed (skipped over) by this allocation, if any
-    //     c. TD -= nearest distances for each of the consumed words (maybe we remember previously marked to avoid lookup)
-    //     d. Updated value of Do: TD / TM
-    //     e. Updated value of De: TM / A
-    //     f. Updated ANN: Do / De
-
-    // How do we judge between larger available and lower clustering?
-    //  Is it better to allocate from region with 1 MB aailable, and ANN 0.2 or 0.5 MB available and ANN 0.01?
-
-    // Example: Consider A = 100, TM = 10, TD = 10, Do = 1, De = 0.5 / square_root(0.1) = 1.581, ANN = 0.632
-    //  There are multiple ways for Do to equal 1:
-    //  Case 1: 10 mark words are in first ten consecutive locations of A, leaving allocation gap of 90
-    //  Case 2: 10 mark wors are in middle ten consecutive locations of A, leaving 2 allocation gaps of 45
-    //    ...
-    //  Case N: (This is worst case) We have 5 clusters and 6 gaps, with each gap of size 90/6 = 15.
-    //          The marked words are at 15,16, 32,33, 49,50, 66,67, 83,84
-
-    // An optimistic prioiritization would be based on case 1, the general formula of "gap size" being:
-    //   optimistic_gap_size (OGS) is: (A - TM * Do)
-    // A pessimistic prioritization would be based on case N, the general formula being:
-    //   pessimistic_gap_size (PGS) is: (A - TM * Do) / (TM / 2 + 1)
-
-    // Note that a region with a higher pessimistic_gap_size will oten have a higher optimistic_gap_size, but
-    // not always. Consider:
-
-    // region 1 with: A = 2M, TM = 1000, Do = 10:
-    //                       OGS = 2M - 10000 = 2_087_152
-    //               PGS = (2M - 10000) / 501 =     4_166
-    // region 2 with A = 2M, TM = 500, Do = 10
-    //                        OGS = 2M - 5000 = 2_092_152
-    //                PGS = (2M - 5000) / 251 =     8_335
-    // region 3 with A = 2M, TM = 15_000, Do = 3
-    //                      OGS = 2M - 45_000 = 2_052_152
-    //            PGS = (2M - 45_000) / 7_501 =       273
-    // region 4 with A = 2M, TM = 6_000, Do = 8
-    //                      OGS = 2M - 48_000 = 2_049_152
-    //            PGS = (2M - 48_000) / 3_001 =       683
-
-    // Optimistically, we would allocate from region 2, then region 1, then region 3, then region 4
-    // Pessimisitcally, we would allocate from region 2, then region 1, then region 4, then region 3
-
-    // I suggest we prioritize in order of decreasing pessimistic_gap_size. This automatically differentiates between
-    // regions that have large allocatable vs smaller allocatable.  I don't see a need to compute De or ANN.
-
-
-    r->set_no_fwt_mark_words((uint32_t) num_forwardings);
+    bool can_reuse = r->prepare_reuse_no_table();
+    if (can_reuse) {
+      r->set_no_fwt_mark_words((uint32_t) num_forwardings);
+#define KELVIN_BODY
+#ifdef KELVIN_BODY
+      log_info(gc)("finish_no_table_region_evacuation() is calling set_reserved_body_words() on region %zu", r->index());
+#endif
+      r->set_reserved_body_words(r->get_expected_forwardings());
+      // Publish the reserve before we drop top to bottom so a concurrent allocator can't see a stale zero reserve.
+      OrderAccess::storestore();
 
 #ifdef KELVIN_DENSITY
-    log_info(gc)("finish_no_table_evac(region %zu) calculates density: %f from num_forwardings: %zu, region_size_words: %zu",
-                 r->index(), ((float) num_forwardings) / ShenandoahHeapRegion::region_size_words(),
-                 num_forwardings, ShenandoahHeapRegion::region_size_words());
+      log_info(gc)("finish_no_table_evac(region %zu) calculates density: %f from num_forwardings: %zu, region_size_words: %zu",
+                   r->index(), ((float) num_forwardings) / ShenandoahHeapRegion::region_size_words(),
+                   num_forwardings, ShenandoahHeapRegion::region_size_words());
                  
 #endif
-
-    r->set_density_at_most_recent_sift(((float) num_forwardings) / ShenandoahHeapRegion::region_size_words());
-    r->set_consumed_mark_words(0);
-    r->set_next_no_fwt_conflict(marking_context()->get_next_marked_addr_ignore_tams(r->bottom(), r->end()));
-    r->set_alt_top(r->top());
-    r->set_top(bottom + pad);
-    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_NO_FWT);
-    r->set_reserved_body_words(num_forwardings);
-    cset->update_map_state(r->index(), CSetState::REUSABLE_MARKWORD);
-
-    OrderAccess::fence();
-    return true;
+      r->set_alt_top(r->top());
+      r->set_top(bottom + pad);
+      r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_NO_FWT);
+      cset->update_map_state(r->index(), CSetState::REUSABLE_MARKWORD);
+      OrderAccess::fence();
+      return true;
+    } else {
+      r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+      return false;
+    }
   }
 }
 
@@ -3271,7 +3206,7 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
         _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
         if (_claimed_for_old != nullptr) {
           _old_top = _claimed_for_old->top();
-          _old_alloc_end = _claimed_for_old->alloc_end();
+          _old_alloc_end = _claimed_for_old->alloc_end<true>();
           _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
         }
       }
@@ -3282,7 +3217,7 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
         _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
         if (_claimed_for_survivors != nullptr) {
           _survivor_top = _claimed_for_survivors->top();
-          _survivor_alloc_end = _claimed_for_survivors->alloc_end();
+          _survivor_alloc_end = _claimed_for_survivors->alloc_end<true>();
           _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
         }
       }
@@ -3290,7 +3225,7 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
         _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
         if (_claimed_for_old != nullptr) {
           _old_top = _claimed_for_old->top();
-          _old_alloc_end = _claimed_for_old->alloc_end();
+          _old_alloc_end = _claimed_for_old->alloc_end<true>();
           _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
         }
       }
@@ -3301,7 +3236,7 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
       _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
       if (_claimed_for_survivors != nullptr) {
         _survivor_top = _claimed_for_survivors->top();
-        _survivor_alloc_end = _claimed_for_survivors->alloc_end();
+        _survivor_alloc_end = _claimed_for_survivors->alloc_end<true>();
         _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
       }
     }
@@ -3463,6 +3398,63 @@ void ShenandoahEvacuationTask::do_preprocessing(uint worker_id, size_t cset_regi
 
   size_t region_size_words = ShenandoahHeapRegion::region_size_words();
   size_t fwt_regions = 0;
+  size_t num_bootstrap_carrier_regions = 0;
+
+  if (total_shortfall > 0) {
+    // Let's reserve _num_workers / 8 bootstrap regions to carry the forewarding tables for other regions.
+    num_bootstrap_carrier_regions = _num_workers / 8;
+    if (num_bootstrap_carrier_regions == 0) {
+      num_bootstrap_carrier_regions = 1;
+    }
+    if (num_bootstrap_carrier_regions * 8 > cset_region_count) {
+      num_bootstrap_carrier_regions = 1;
+    }
+    if (worker_id < num_bootstrap_carrier_regions) {
+      ShenandoahConcurrentEvacuateRegionObjectClosure cl(_heap);
+      uint32_t cset_index = _cset->claim_next_index();
+      assert(cset_index < cset_region_count, "GC workers must wait for preprocessing to finish");
+      ShenandoahHeapRegion* r = _cset->cset_region(cset_index);
+      assert(!_cset->is_reusable(r), "Degen should not resume with preprocessing");
+      r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Planned_FWT);
+      size_t num_forwardings = evacuate_region(r, cl);
+      size_t num_entries = r->calculate_entries_in_forward_table(num_forwardings);
+      if (num_entries > 0) {
+        r->set_expected_forwardings(num_forwardings);
+        r->set_fwt_entries(num_entries);
+        bool finished = _heap->finish_fwt_region_evacuation(r);
+        if (!finished) {
+          ShenandoahEarlyRecycleStatus unfinished_status = r->get_early_recycle_status();
+          assert(unfinished_status == ShenandoahEarlyRecycleStatus::Abandoned, "Unfinished region should have Abandoned status");
+        }
+      } else {
+        // We failed to build the forward table so we cannot recycle this region. Region that fails FWT constaint is also
+        // a poor choise for No-table recycling.
+        r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+      }
+      if (cset_index + 1 == num_bootstrap_carrier_regions) {
+        // I just evacuated the last of bootstrap carrier regions
+        uint32_t yields = 0;
+        // Iterate through all but the last carrier region.  We knkow the last carrier region is prepared because we did it.
+        for (size_t i = 0; i < num_bootstrap_carrier_regions - 1; i++) {
+          ShenandoahHeapRegion* r = _cset->cset_region(i);
+          ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
+          while (status != ShenandoahEarlyRecycleStatus::Prepared_FWT && status != ShenandoahEarlyRecycleStatus::Abandoned) {
+            yield_or_sleep(yields);
+            status = r->get_early_recycle_status();
+          }
+        }
+        // All of the candidate carrier regions have been prepared (evacuated). We may end up with fewer than this number
+        // of carrier regions if there are any difficulities encountered during finishing (e.g. overflow of the constructed
+        // foreward tables).
+        _heap->free_set()->publish_carrier_regions(num_bootstrap_carrier_regions, _cset, _concurrent);
+      }
+      if (ShenandoahPruneFWTCollisionChains) {
+        // These bootstrap carrier regions should be the only regions that require pruning.  Pruning can happen before
+        // or after the region's forwarding table is published.
+        r->forwarding_table().prune_collision_chains();
+      }
+    }
+  }
 
   for (size_t i = worker_id; i < cset_region_count; i += _num_workers) {
     // Yield but do not cancel. Once started, preprocessing must finish.
@@ -3470,6 +3462,10 @@ void ShenandoahEvacuationTask::do_preprocessing(uint worker_id, size_t cset_regi
       SuspendibleThreadSet::yield();
     }
     my_preprocessed_regions++;
+    if (i < num_bootstrap_carrier_regions) {
+      // This region was already preprocessed to become a bootstrap carrier region
+      continue;
+    }
     ShenandoahHeapRegion* r = _cset->cset_region(i);
     size_t num_entries;
     if (backfill < my_shortfall) {

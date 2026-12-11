@@ -235,12 +235,17 @@ bool ShenandoahFreeSet::can_allocate_from(size_t idx) const {
   return can_allocate_from(r);
 }
 
+// KELVIN TODO: should we template this?  Often, we know from context whether region was early recycled, and how.
 size_t ShenandoahFreeSet::alloc_capacity(ShenandoahHeapRegion *r) const {
   if (r->is_trash()) {
     // This would be recycled on allocation path
     return ShenandoahHeapRegion::region_size_bytes();
+  } else if (r->was_early_recycled_with_fwd_table()) {
+    return r->early_recycled_alloc_free<true>();
+  } else if (r->was_early_recycled_without_fwd_table()) {
+    return r->early_recycled_alloc_free<false>();
   } else {
-    return r->alloc_free();
+    return r->free();
   }
 }
 
@@ -902,10 +907,17 @@ move_from_partition_to_partition_with_deferred_accounting(idx_t idx, ShenandoahF
   assert (new_partition < NumPartitions, "New partition must be valid");
   assert (available <= _region_size_bytes, "Available cannot exceed region size");
   assert (_membership[int(orig_partition)].is_set(idx), "Cannot move from partition unless in partition");
-  assert ((r != nullptr) && ((r->is_trash() && (available == _region_size_bytes)) ||
-                             (r->used_with_reserve() + available == _region_size_bytes)),
-          "Used: %zu + reserved: %zu + available: %zu should equal region size: %zu",
-          r->used(), r->reserved_bytes(), available, _region_size_bytes);
+  assert ((r != nullptr) &&
+          ((r->is_trash() && (available == _region_size_bytes)) ||
+           (!r->was_early_recycled() && r->used() + available == _region_size_bytes) ||
+           (r->was_early_recycled_with_fwd_table() && r->used_with_reserve<true>() + available == _region_size_bytes) ||
+           (r->was_early_recycled_without_fwd_table() && r->used_with_reserve<false>() + available == _region_size_bytes)),
+          "r: " PTR_FORMAT " (index: %zu), is_trash: %s, available: %zu, used: %zu, region_size: %zu\n"
+          "   early_recycled_with_table: %s, used_with_reserve<true>: %zu\n"
+          "   early_recycled_without_table: %s, used_with_reserve<false>: %zu",
+          p2i(r), r->index(), r->is_trash()? "yes": "no", available, r->used(), _region_size_bytes,
+          r->was_early_recycled_with_fwd_table()? "yes": "no", r->used_with_reserve<true>(),
+          r->was_early_recycled_without_fwd_table()? "yes": "no", r->used_with_reserve<false>());
 
   // Expected transitions:
   //  During rebuild:         Mutator => Collector
@@ -1113,6 +1125,10 @@ void ShenandoahRegionPartitions::assert_bounds() {
   bool allocating_early;
   if (_free_set->allocating_from_early_recycled_regions()) {
     allocating_early = true;
+    // Note that this total ignores the total early-recycled no-table regions that are "on the bench", the ones
+    // that were prepared but have not yet been made active.  Once a region is made active, it is counted as part
+    // of the early_recycled_no_table_capacity() until it is retired, at which time it becomes part of the
+    // early_recycled_no_table_retired_capacity().
     early_recycled_region_capacity = (_free_set->early_recycled_retired_capacity() +_free_set->early_recycled_tlab_capacity() + 
                                       _free_set->early_recycled_shared_alloc_capacity() +
                                       _free_set->early_recycled_no_table_capacity() +
@@ -1165,7 +1181,9 @@ void ShenandoahRegionPartitions::assert_bounds() {
           // Note that early recycled regions are in the cset.
           assert(r->is_cset() || (alloc_capacity < PLAB::min_size() * HeapWordSize),
                  "Expect retired remnant size to be smaller than min plab size");
-          if (!r->was_early_recycled()) {
+          if (!allocating_early || !r->was_early_recycled()) {
+            // During evacuation, some early-recycled regions may hold evacuated objects. This does not count as allocating_early.
+
             // Since this NotFree region was not early recycled, we count it as legitimately retired. None of its
             // memory can be allocated at this time, so we set alloc_capacity to 0.  (A partially consumed CSET region
             // may not be early recycled if, for example, the forwarding table consumes so much of the region's memory
@@ -1177,17 +1195,31 @@ void ShenandoahRegionPartitions::assert_bounds() {
             log_info(gc)("NotFree region %zu was not early recycled", r->index());
 #endif
           } else {
-            // otherwise, we count used as size of forwarding table plus accumulated allocations.
-            assert(_free_set->allocating_from_early_recycled_regions() || (r->top() == r->bottom()),
-                   "r->was_early_recycled() implies we are allocating from early-recycled regions");
+            // Otherwise, we count used as size of forwarding table plus accumulated allocations.
+            // Note: even before _free_set->allocating_from_early_recycled_regions() is true, we may evacuate into
+            //       an early-recycled_region, in which case (r->top() may be > r->bottom())
+            // assert(_free_set->allocating_from_early_recycled_regions() || (r->top() == r->bottom()),
+            //        "r->was_early_recycled() implies we are allocating from early-recycled regions");
+            // Note that assert_bounds() does not have precise visibility to every evacuation allocation.  A GC
+            // worker thread which has claimed an early-recycled region for the purpose of evacuating into this
+            // region does not update top() after each evacuation.  Rather it updates top() only when it is ready
+            // to unclaim or retire the region.
             early_recycled_tally_capacity += _region_size_bytes;
             early_recycled_tally_used += _region_size_bytes - alloc_capacity;
 #ifdef KELVIN_DEBUG_BOUNDS
-            log_info(gc)("Early recycled region %zu has alloc_capacity: %zu, bottom: " PTR_FORMAT ", top: " PTR_FORMAT
-                         ", alloc_end: " PTR_FORMAT "(allocatable_words %zu)", r->index(), alloc_capacity,
-                         p2i(r->bottom()), p2i(r->top()), p2i(r->alloc_end()), r->alloc_end() - r->top());
-            log_info(gc)(" early_recycled_tally_capacity: %zu", early_recycled_tally_capacity);
-            log_info(gc)(" early_recycled_tally_used: %zu", early_recycled_tally_used);
+            if (r->was_early_recycled_with_fwd_table()) {
+              log_info(gc)("Early recycled region %zu has alloc_capacity: %zu, bottom: " PTR_FORMAT ", top: " PTR_FORMAT
+                           ", alloc_end: " PTR_FORMAT "(allocatable_words %zu)", r->index(), alloc_capacity,
+                           p2i(r->bottom()), p2i(r->top()), p2i(r->alloc_end<true>()), r->alloc_end<true>() - r->top());
+              log_info(gc)(" early_recycled_tally_capacity: %zu", early_recycled_tally_capacity);
+              log_info(gc)(" early_recycled_tally_used: %zu", early_recycled_tally_used);
+            } else {
+              log_info(gc)("Early recycled region %zu has alloc_capacity: %zu, bottom: " PTR_FORMAT ", top: " PTR_FORMAT
+                           ", end: " PTR_FORMAT "(allocatable_words %zu)", r->index(), alloc_capacity,
+                           p2i(r->bottom()), p2i(r->top()), p2i(r->end()), r->end() - r->top());
+              log_info(gc)(" early_recycled_tally_capacity: %zu", early_recycled_tally_capacity);
+              log_info(gc)(" early_recycled_tally_used: %zu", early_recycled_tally_used);
+            }
 #endif
           }
           if (r->is_old()) {
@@ -1506,8 +1538,9 @@ ShenandoahFreeSet::ShenandoahFreeSet(ShenandoahHeap* heap, size_t max_regions) :
   _early_recycled_shared_alloc_used(0),
   _early_recycled_retired_used(0),
   _early_recycled_no_table_regions_count(0),
-  _early_recycled_no_table_used(0),
   _early_recycled_no_table_retired_regions_count(0),
+  _early_recycled_no_table_total_regions_count(0),
+  _early_recycled_no_table_used(0),
   _early_recycled_no_table_retired_used(0),
   _total_young_used(0),
   _total_old_used(0),
@@ -2498,231 +2531,54 @@ void ShenandoahFreeSet::move_regions_from_collector_to_mutator(size_t max_xfer_r
                      byte_size_in_proper_unit(old_collector_xfer), proper_unit_for_byte_size(old_collector_xfer));
 }
 
-#ifdef KELVIN_DEPRECATE
-// RECYCLING IS NOW DONE AT START OF EVAC, SO WE DON'T NEED THIS SERVICE THOUGH WE MAY NEED TO DUPLICATE SOME OF WHAT
-// USED TO BE DONE HERE.
-// 
-
-
-// Make early recycled regions available to satisfy mutator allocations. This happens at the end of evacuation.
-// During evacuation, early recycled regions are only available to GC workers to hold evacuated objects. By the
-// time this function is invoked, all regions have already been prepared: forward tables have been constructed,
-// mark-word density for no-table recycled region have been computed. Note that top() is not necessarily bottom()
-// for early recycled regions because regions may already hold newly evacuated objects. 
-bool ShenandoahFreeSet::recycle_cset_region_before_update(ShenandoahHeapRegion* r,
-                                                          size_t& recycled_bytes, size_t& recycled_regions,
-                                                          size_t& young_recycled_regions) {
-  shenandoah_assert_heaplocked();
-
-  // A region is reusable iff it has a forwarding table.
-  assert(_heap->collection_set()->is_reusable(r), "precondition: region must be reusable");
-  size_t i = r->index();
-  assert(_partitions.membership(i) == ShenandoahFreeSetPartitionId::NotFree,
-         "Cset region must not already be in a free partition");
-
-  {
-    // We've saved away the original value of top in the alt_top field.
-    HeapWord* top = r->alt_top();
-#ifdef ASSERT
-    HeapWord* bottom = r->bottom();
-    ShenandoahMarkingContext* ctx = _heap->marking_context();
-    HeapWord* tams = ctx->top_at_mark_start(r);
-#undef GATHER_STATS
-#ifdef GATHER_STATS
-    // KELVIN TO DO:
-    //  THIS STATISTICS GATHERING CODE WAS WRITTEN BEFORE WE IMPLEMENTED RECYCLE DURING EVACUATION. AS WRITTEN, IT IS NO
-    //  LONGER CORRECT.
-    deliberate syntax error;
-    HeapWord* start = bottom;
-    size_t reserved_words = r->reserved_bytes() / HeapWordSize;
-    HeapWord* end = r->end() - reserved_words;
-    size_t allocatable_words = end - start;
-    double percent_allocatable = (100.0 * allocatable_words) / ShenandoahHeapRegion::region_size_words();
-    double percent_fwt = (100.0 * reserved_words) / ShenandoahHeapRegion::region_size_words();
-    log_info(gc)("FWT STATS for recycled region %zu, allocatable words: %zu (%.1f%%), foward table consumes %zu words (%.1f%%)",
-                 r->index(), allocatable_words, percent_allocatable, reserved_words, percent_fwt);
-
-    // If we're padding for start of a shared allocation, where did the pad start?
-    HeapWord* pad_start_addr = nullptr;
-    HeapWord* pad_end_addr = nullptr;
-    size_t shared_pad_max = 0;
-    size_t total_shared_pad = 0;
-    size_t total_pads = 0;
-    size_t forwarded_objects = 0;
-
-    HeapWord* tlab_start_addr = nullptr;
-    size_t max_tlab_words = 0;
-    size_t min_tlab_words = 0;
-    size_t total_tlab_available = 0;
-    size_t total_tlab_unavailable = 0;
-    size_t tlab_count = 0;
-
-    size_t total_evacuated_words = 0;
-
-    if (!ctx->is_marked_ignore_tams(start)) {
-      start = ctx->get_next_marked_addr_ignore_tams(start + 1, end);
-    }
-    tlab_start_addr = start;
-
-    while (start < end) {
-      assert(ctx->is_marked_ignore_tams(start), "Loop invariant");
-      assert(tlab_start_addr != nullptr, "Loop invariant");
-      forwarded_objects++;
-      oop obj = cast_to_oop(start);
-      total_evacuated_words += obj->size();
-
-      size_t tlab_words = start - tlab_start_addr;
-      if (tlab_words > PLAB::min_size()) {
-        total_tlab_available += tlab_words;
-        tlab_count++;
-        if (tlab_words > max_tlab_words) {
-          if (max_tlab_words == 0) {
-            min_tlab_words =tlab_words;
-          }
-          max_tlab_words = tlab_words;
-        } else if (tlab_words < min_tlab_words) {
-          min_tlab_words = tlab_words;
-        }
-      } else {
-        // The gap between forwarded objects is less than min tlab size
-        total_tlab_unavailable += tlab_words;
-      }
-      tlab_start_addr = start + ShenandoahHeap::min_fill_size();
-
-      if (pad_start_addr == nullptr) {
-        pad_start_addr = start;
-        pad_end_addr = start + ShenandoahHeap::min_fill_size();
-      } else if ((pad_end_addr == start) && (ShenandoahHeap::min_fill_size() == 1)) {
-        // We expand the pad because there's no room to place an object between fill words.
-        pad_end_addr = start + 1;
-      } else {
-        // The gap between forwarded objects is larger than the fill size, so we can end the padding
-        if (pad_end_addr == start) {
-          pad_end_addr = start + 1;
-        }
-        size_t pad_words = pad_end_addr - pad_start_addr;
-        // Note that it would be very unprobable for us to experience all of these pads within this region.  In the ideal
-        // case, we experience none of the pads. The total is the very worst case we could experience.
-        total_shared_pad += pad_words;
-        total_pads++;
-        if (pad_words > shared_pad_max) {
-          shared_pad_max = pad_words;
-        }
-        pad_start_addr = start;
-        pad_end_addr = start + ShenandoahHeap::min_fill_size();
-      }
-      start = ctx->get_next_marked_addr_ignore_tams(start + 1, end);
-    }
-    assert(start == end, "Post condition for loop");
-    size_t tlab_words = end - tlab_start_addr;
-    if (tlab_words > PLAB::min_size()) {
-      total_tlab_available += tlab_words;
-      tlab_count++;
-      if (tlab_words > max_tlab_words) {
-        if (max_tlab_words == 0) {
-          min_tlab_words =tlab_words;
-        }
-        max_tlab_words = tlab_words;
-      } else if (tlab_words < min_tlab_words) {
-        min_tlab_words = tlab_words;
-      }
-    } else {
-      // The gap between forwarded objects is less than min tlab size
-      total_tlab_unavailable += tlab_words;
-    }
-
-    if (pad_start_addr != nullptr) {
-      size_t pad_words = start - pad_start_addr;
-      total_shared_pad += pad_words;
-      total_pads++;
-      if (pad_words > shared_pad_max) {
-        shared_pad_max = pad_words;
-      }
-    }
-    double percent_evacuated = (100.0 * total_evacuated_words) / ShenandoahHeapRegion::region_size_words();
-    log_info(gc)(" Total evacuated words from this region: %zu (%.1f%%)", total_evacuated_words, percent_evacuated);
-
-    double percent_tlab = (100.0 * total_tlab_available) / allocatable_words;
-    size_t tlab_waste = total_tlab_unavailable + forwarded_objects * ShenandoahHeap::min_fill_size();
-    double percent_tlab_waste = (100.0 * tlab_waste) / allocatable_words;
-    size_t average_tlab_size = total_tlab_available / tlab_count;
-    double percent_tlab_size = (100.0 * average_tlab_size) / PLAB::min_size();
-
-    double percent_shared_pad_waste = (100.0 * total_shared_pad) / allocatable_words;
-    size_t average_pad = total_shared_pad / total_pads;
-    log_info(gc)(" TLAB total words: %zu, percent of available: %.1f%%, TLAB waste (words): %zu, percent of available: %.1f%%",
-                 total_tlab_available, percent_tlab, tlab_waste, percent_tlab_waste);
-    log_info(gc)("  average TLAB size (words): %zu, Percent of min size: %.1f%%, min/max TLAB sizes (words): %zu/%zu",
-                 average_tlab_size, percent_tlab_size, min_tlab_words, max_tlab_words);
-    log_info(gc)(" Worst-case padding to avoid forwarded object collisions (total words): %zu, percent of available: %.1f%%",
-                 total_shared_pad, percent_shared_pad_waste);
-    log_info(gc)("  average pad (words): %zu, largest pad (words): %zu", average_pad, shared_pad_max);
-
-#endif   // GATHER_STATS (only under ASSERT)
-#endif   // ASSERT
-    log_info(gc)("recycle region %zu: top=" PTR_FORMAT " alloc_end=" PTR_FORMAT,
-                 i, p2i(top), p2i(r->alloc_end()));
-  }
-
-  size_t available = r->capacity() - r->reserved_bytes();
-  bool reuse_body = ShenandoahCSetAllocation && (available >= PLAB::min_size() * HeapWordSize);
-  r->recycle_early(reuse_body);
-  if (!reuse_body) {
-    if (ShenandoahCSetAllocation) {
-      log_info(gc)(" %s region has only %zu available, so not going to make this free: capacity: %zu, tail_bytes: %zu",
-                   r->is_young()? "young": "old", available, r->capacity(), r->reserved_bytes());
-      // Since !reuse_body, this region is not recycled early, so it is not added to the retired regions.
-    }
-    return false;
-  } else {
-    size_t potential_tlab_size = early_recycled_tlab_available_size(r);
-    if (potential_tlab_size < ShenandoahHeap::min_fill_size()) {
-      // No usable gap; exclude r from allocation.
-      insert_retired_region(r);
-    } else if (potential_tlab_size >= PLAB::min_size()) {
-      insert_tlab_region(r, potential_tlab_size);
-    } else {
-#define KELVIN_NOISE
-#ifdef KELVIN_NOISE
-      log_info(gc)("insert_shared_alloc_region(%zu) at line 2685", r->index());
-#endif
-      insert_shared_alloc_region(r);
-    }
-  }
-  size_t region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
-  if (r->is_old()) {
-    // Move this region from OldCollector capacity to Mutator capacity.  Even if this region had not been totally consumed,
-    // since the region had been retired, it was treated as entirely used.
-    _partitions.decrease_used(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
-    _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
-    // In subsequent accounting, this region is treated as YOUNG
-    r->set_affiliation(ShenandoahAffiliation::YOUNG_GENERATION);
-  } else {
-    // Even if this region had not been totally consumed, since the region had been retired, it was treated as entirely used.
-    // We know this region was originally in Mutator partition since it is not old, and since it was retired.
-    _partitions.decrease_used(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-    // We do not count early-recycled regions as part of partition accounting
-    _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-    young_recycled_regions++;
-  }
-
-  ShenandoahFreeSetPartitionId orig_partition = membership(i);
-  assert(orig_partition == ShenandoahFreeSetPartitionId::NotFree, "cset regions should be in the NotFree partition");
-  // Since orig_partition is NotFree, we don't have to adjust capacity, available, and used for orig_partition
-
-  recycled_bytes += available;
-  recycled_regions++;
-  return true;
-}
-#endif
-
+template <bool has_fwd_table>
 static inline bool too_small_for_plab(ShenandoahHeapRegion* r) {
-  return r->top() + PLAB::min_size() >= r->alloc_end();
+  return r->top() + PLAB::min_size() >= r->alloc_end<has_fwd_table>();
 }
 
 void ShenandoahFreeSet::recycle_collection_set() {
   // KELVIN TODO: As currently implemented, we hold the heap lock throughout this process. 
-  // Next step: do this without heap lock.  Do not set the _allocating_in_early_recycled flag until after this is done.
+  // Next steps:
+  //  [1] Do this without heap lock.  Do not set the _allocating_in_early_recycled flag until at least some of this is done.
+  //  [2] Fix up early-recycling allocations to use CAS locks instead of global heap lock
+  //
+  //      Key ideas:
+  //        3 locks for shared-alloc, tlab-alloc, no-table alloc
+  //        Each lock is a 64-bit word comprising 32-bits to represents requests and 32-bits to represent completions
+  //        Acquiring lock consists of atomically increasing the "requests" component by 1
+  //        Acquiring lock with requests = N gives me exclusive access to region N within this segment
+  //        I release my lock by incrementing the "completions" component of the lock word.
+  //        If I acquire the lock for region X and X is greater than the number of regions in this segment:
+  //         This segment is exhausted, it's time to refresh the segment.
+  //         I spin waiting for the lock-word to equal requests == X or larger, completions == X-1
+  //         Then I atomically set the lock word to 0xffff_ffff_ffff_ffff
+  //         If my spin-wait observes a new lock-word value with requests smaller than X, that means some other thread
+  //           thread has refreshed the segment. I can resume my search for an allocation region.
+  //         When I acquire the "universal" 0xfff_fff_fff_ffff spin lock for the region, I will refresh the segment by
+  //          iterating over the regions and reordering so the "preferred region" is at the front of the queue.  If we are
+  //          using CAS lock with no-table regions, we might want to increase the target number of active no-table regions
+  //          to 15 from 7 to reduce the frequency of refreshes.)
+  //         If we exhaust either the tlab-allocatable or shared-allocatable segments, we acquire the universal locks for both
+  //          segments, always acquiring the universal tlab lock first (to avoid deadlock). With both locks held:
+  //          1. Iterate over all allocated tlab regions. Reclassify each region.
+  //          2. If the region is no longer eligible to act as a tlab-allocatable, remove from tlab set and insert into
+  //             shared-allocatable set.
+  //          3. If the region is still eligible to act as a tlab-allocatable, remove from tlab set and re-insert into
+  //             tlab set at the newly sorted position.
+  //          4. Next, iterate over all allocated shared-allocatable regions.  Reclassify each region.
+  //          5. If the region is now eligible to act as a tlab-allocatable region, remove from shared-allocatable segment
+  //             and insert into tlab-allocatable at sorted position
+  //          6. If the region is not eligible to act as a tlab-allocatable region, remove from shared-allocatable segment
+  //             and re-insert into the shared-allocatable segment at newly sorted position.
+  //          7. We need to introduce a new API for both segments:
+  //              remove_regions(ShenandoahHeapRegion* buffer[N], size_t N)
+  //             This removes all N regions from the sorted heap, copying them into the buffer array.  We don't need the
+  //             "data" values associated with each entry because that is no longer valid. This is why we have to reclassify.
+  //             We cannot remove these entries "1 by 1" because each removal may result in changing the order of the other
+  //             regions in the heap.
+  //          8. Refine the "algorithm" above.  First remove all the tlab regions from that segment. Then remove all the
+  //             shared-allocatable regions from the other segment.  Then iterate and insert into appropriate segments.
+
 
   shenandoah_assert_heaplocked();
   size_t recycled_regions = 0;
@@ -2731,141 +2587,103 @@ void ShenandoahFreeSet::recycle_collection_set() {
   // Individual early-recycled regions must be forwarded before init-update-refs handhshake begins.  This code is invoked
   // following completion of init-update-refs handshake.  Here, we turn on allocations from early-recycled regions.
 
-  // The cset regions now occupy the first elements of _early_recycled_regions arrays.
+  // On entry, the early-recycled tlab regions now occupy the first <N> elements of _early_recycled_regions array:
+  //  Published, Retired, Abandoned are intermingled.  There should be no Claimed.
+  //  What we want to do for fwt-regions:
+  //   Remember how many fwt-regions we have
+  //   Reset the counters for retired, shared-allocatable, tlab-allocatable
+  //   Iterate through these regions
+  //    1. Move Abandoned regions to Retired
+  //    2. Move Retired to Retired
+  //    3. For Published, ask how much contiguous memory is available?
+  //       a) If next slot is larger than PLAB:min_size(), put this region into the TLAB-allocatable segment
+  //       b) Else, but this in the shared-allocatable segment
+  // How do I avoid overwriting slots?
+  //  From low to high, examine each entry:
+  //   if the entry is Published_FWT and region is suitable for tlab allocation, "insert" into the tlab range
+  //   else {
+  //     copy "overwritten" value from end of array to this location and arrange to reprocess this location
+  //     place this entry into the shared-allocatable segment (even if it is Retired), but don't sort.
+  //   }
+  //   Now, the tlab-allocatable segment is "ready"
+  //  From low to high within the shared-allocatable range
+  //   If the entry is Prepared_FWT, insert this into the shared-allocatable segment (sorted by available)
+  //   else { // This is a retired region
+  //     copy "overwritten" value from end of array to this location and arrange to reproess this location
+  //     place this entry into the Retired region
+  //   }
+  //  From low to high within the no-table range
+  //   If the entry is Planned_NO_FWT, finish_no_table_region() and insert into the no-table segment (as currently implemented)
+  //   else { // Not expecting anything else
 
   ShenandoahFreeSet* free_set = _heap->free_set();
   ShenandoahCollectionSet* cset = _heap->collection_set();
-  size_t num_early_recycle_regions = free_set->num_tlab_regions();
-  size_t total_regions = _heap->num_regions();
+  size_t cset_region_count = cset->count();
 
+  size_t num_no_fwt_regions = 0;
   size_t num_fwt_regions = 0;
-  size_t num_no_table_regions = 0;
 
-  if (num_early_recycle_regions * 2 > total_regions) {
-    // In this loop, we:
-    // 1. Remove regions that satisfy r->has_self_forward(); they cannot be early recycled
-    // 2. Move all fwt regions to the front of queue
-    // 3. Move all no-table regions to the end of the early_recycled_regions array, taking care to not overwrite the
-    //    end of the unprocessed regions array (since no-table regions grow backward from the end of the
-    //    early_recycled_regions_rray.
-    size_t regions_to_be_processed = num_early_recycle_regions;
-    for (size_t i = 0; i < regions_to_be_processed; i++) {
-      ShenandoahHeapRegion* r = get_tlab_region(i);
-      assert(cset->is_reusable(r) || r->has_self_forwards() ||
-             (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Abandoned), "Should not be here");
-      if (!r->has_self_forwards()) {
-        switch (r->get_early_recycle_status()) {
-          case ShenandoahEarlyRecycleStatus::Planned_NO_FWT:
-          case ShenandoahEarlyRecycleStatus::Claimed_NO_FWT:
-          case ShenandoahEarlyRecycleStatus::Planned_FWT:
-          case ShenandoahEarlyRecycleStatus::Prepared_FWT:
-          case ShenandoahEarlyRecycleStatus::Publishing_FWT:
-          case ShenandoahEarlyRecycleStatus::Claimed_FWT:
-          default:
-            assert(false, "Should have already transitioned from this state: %d", (int) r->get_early_recycle_status());
-            break;
-            
-          case ShenandoahEarlyRecycleStatus::Published_FWT:
-          case ShenandoahEarlyRecycleStatus::Retired_FWT:
-          {
-            size_t dest_index = num_fwt_regions++;
-            if (dest_index < i) {
-              set_tlab_region_slot(dest_index, r);
-            } // else, no need to side this object;
-            break;
-          }
-          case ShenandoahEarlyRecycleStatus::Prepared_NO_FWT:
-          case ShenandoahEarlyRecycleStatus::Retired_NO_FWT:
-          {
-            // Copying this region to the no_table_regions array may overwrite the last interesting element of the
-            // tlab region array, so we copy the last entry in the array to the slot just processed before copying
-            // the original value of this slot to the no_table regions.
-            size_t potential_overwrite_index = --regions_to_be_processed;
-            if (potential_overwrite_index > i) {
-              ShenandoahHeapRegion* potentially_overwritten_region = get_tlab_region(potential_overwrite_index);
-              // We decrement i so that it will re-examine the entry at this index
-              set_tlab_region_slot(i--, potentially_overwritten_region);
-            } // else, we are processing the last region to be processed. At top of loop, we will exit loop.
-            set_no_table_region_slot(num_no_table_regions++, r);
-            break;
-          }
-          case ShenandoahEarlyRecycleStatus::Abandoned:
-            // We were not able to recycle this cset region. Remove from our tracking data by falling through.
-            // KELVIN TODO: Might be better to move to retired.  Then we can iterate over collection set without
-            // having to iterate over all num_regions.
-            break;
-        }
-      } // else, skip this self_forwarded region.  
-    }
-  } else {
-    // In this loop, we:
-    // 1. Remove regions that satisfy r->has_self_forward(); they cannot be early recycled
-    // 2. Move all fwt regions to the front of queue
-    // 3. Move all no-table regions to the end of the early_recycled_regions array
-    for (size_t i = 0; i < num_early_recycle_regions; i++) {
-      ShenandoahHeapRegion* r = get_tlab_region(i);
-      assert(cset->is_reusable(r) || r->has_self_forwards() ||
-             (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Abandoned), "Should not be here");
-      if (!r->has_self_forwards()) {
-        switch (r->get_early_recycle_status()) {
-          case ShenandoahEarlyRecycleStatus::Planned_NO_FWT:
-          case ShenandoahEarlyRecycleStatus::Claimed_NO_FWT:
-          case ShenandoahEarlyRecycleStatus::Planned_FWT:
-          case ShenandoahEarlyRecycleStatus::Prepared_FWT:
-          case ShenandoahEarlyRecycleStatus::Publishing_FWT:
-          case ShenandoahEarlyRecycleStatus::Claimed_FWT:
-          default:
-            assert(false, "Should have already transitioned from this state: %d", (int) r->get_early_recycle_status());
-            break;
-            
-          case ShenandoahEarlyRecycleStatus::Published_FWT:
-          case ShenandoahEarlyRecycleStatus::Retired_FWT:
-            set_tlab_region_slot(num_fwt_regions++, r);
-            break;
-            
-          case ShenandoahEarlyRecycleStatus::Prepared_NO_FWT:
-          case ShenandoahEarlyRecycleStatus::Retired_NO_FWT:
-            set_no_table_region_slot(num_no_table_regions++, r);
-            break;
-            
-          case ShenandoahEarlyRecycleStatus::Abandoned:
-            // We were not able to recycle this cset region. Remove from our tracking data by falling through.
-            // KELVIN TODO: Might be better to move to retired.  Then we can iterate over collection set without
-            // having to iterate over all num_regions.
-            break;
-        }
-      } // else, skip this self_forwarded region.  
-    }
-  }
+  // In first pass, move all Retiree_FWT and Abandoned and Prepared_NO_FWT to the no_table_region_slots.
 
-  initialize_recycled_region_arrays(num_fwt_regions, num_no_table_regions);
 
-  // Sift no-table regions into active and retired.
-  size_t num_no_table_retired = 0;
-  size_t num_no_table = 0;
-  for (size_t i = 0; i + num_no_table_retired < num_no_table_regions; i++) {
-    ShenandoahHeapRegion* r = get_no_table_region(i);
-    bool success = recycle_before_update_refs(r);
+  // In this loop, we:
+  // 1. Abandoned and Retired regions are treated as FWT regions, destined for early retirement.
+  // 2. Move all fwt regions to the front of queue
+  // 3. Move all no-table regions to the end of the early_recycled_regions array
+  size_t cset_region_slots_to_examine = cset_region_count;
+  for (size_t i = 0; i < cset_region_slots_to_examine; i++) {
+    ShenandoahHeapRegion* r = get_tlab_region(i);
     ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
-    if (success && (status == ShenandoahEarlyRecycleStatus::Prepared_NO_FWT)) {
-      size_t marks_per_4096B = (size_t) (r->get_density_at_most_recent_sift() * (4096 / HeapWordSize));
-#define KELVIN_MARK_DENSITY
-#ifdef KELVIN_MARK_DENSITY
-      log_info(gc)("Calculating marks_per as %zu from density %f for region %zu, inserting no_table",
-                   marks_per_4096B, r->get_density_at_most_recent_sift(), r->index());
-#endif
-      insert_no_table_region(r, marks_per_4096B);
-      num_no_table++;
-    } else {
-      assert(!success || (status == ShenandoahEarlyRecycleStatus::Retired_NO_FWT), "Precondition");
-      // We will overwrite this region when we insert r into retired range
-      ShenandoahHeapRegion* overwrite_region = get_no_table_retired(num_no_table_retired);
-      insert_no_table_retired_region(r);
-      // Decrement i so we can process the overwrite_region on next iteration
-      set_no_table_region_slot(i--, overwrite_region);
-      num_no_table_retired++;
+    if (r->has_self_forwards()) {
+      // Self-forwarding is detected before any choice to early recycle with or without forweard table.
+      assert(status == ShenandoahEarlyRecycleStatus::Abandoned, "Consistency");
+    }
+    switch (status) {
+      case ShenandoahEarlyRecycleStatus::Retired_NO_FWT:
+        // No NO_FWT allocations during evacuation, so no retirment
+      case ShenandoahEarlyRecycleStatus::Planned_NO_FWT:
+      case ShenandoahEarlyRecycleStatus::Claimed_NO_FWT:
+      case ShenandoahEarlyRecycleStatus::Planned_FWT:
+      case ShenandoahEarlyRecycleStatus::Prepared_FWT:
+      case ShenandoahEarlyRecycleStatus::Publishing_FWT:
+      case ShenandoahEarlyRecycleStatus::Claimed_FWT:
+      default:
+        assert(false, "Should not see state %d at start of update refs",  (int) r->get_early_recycle_status());
+        break;
+            
+      case ShenandoahEarlyRecycleStatus::Prepared_NO_FWT:
+      {
+        ShenandoahHeapRegion* overwrite_region = cset->cset_region(--cset_region_slots_to_examine);
+        save_no_table_region(num_no_fwt_regions++, r);
+        // Decrement i so we will process overwrite_region on next iteration of this loop
+        set_tlab_region_slot(i--, overwrite_region);
+        break;
+      }
+      case ShenandoahEarlyRecycleStatus::Published_FWT:
+      case ShenandoahEarlyRecycleStatus::Retired_FWT:
+      case ShenandoahEarlyRecycleStatus::Abandoned:
+        set_tlab_region_slot(num_fwt_regions++, r);
+        break;
     }
   }
+
+  initialize_recycled_region_arrays(num_fwt_regions, num_no_fwt_regions);
+
+  // Properly insert the no-table regions into no-table set
+  size_t num_no_table_retired = 0;
+  // Initially sort the no-table array according to mark-word conflicts so that we can prioritize no-table allocations
+  // from regions with lowest mark-word density. The region with the lowest mark words should be the last region
+  // in this array segment. This will be the first no-table region from which we will make allocations.
+  sort_early_recycle_no_table_for_update_refs(num_no_fwt_regions);
+
+#define KELVIN_NO_TABLE
+#ifdef KELVIN_NO_TABLE
+  log_info(gc)("We have sorted %zu no-table regions by increasing mark words", num_no_fwt_regions);
+  for (size_t i = 0; i < num_no_fwt_regions; i++) {
+    ShenandoahHeapRegion* r = get_no_table_region(i);
+    log_info(gc)("No-Table Region %zu has %u mark words", r->index(), r->get_mark_words<false>());
+  }
+#endif
 
   // Now, sift fwt tables into TLAB-allocatable, shared-allocatable, and retired.
   size_t num_shared_alloc = 0;
@@ -2873,13 +2691,12 @@ void ShenandoahFreeSet::recycle_collection_set() {
   size_t num_fwt_retired = 0;
 #define KELVIN_DIAGNOSE
 #ifdef KELVIN_DIAGNOSE
-  log_info(gc)("Sifting fwt tables, num_fwt_regions: %zu", num_fwt_regions);
+  log_info(gc)("Sifting fwd table regions, num_fwt_regions: %zu", num_fwt_regions);
 #endif
   for (size_t i = 0; i + num_fwt_retired + num_shared_alloc < num_fwt_regions; i++) {
     ShenandoahHeapRegion* r = free_set->get_tlab_region(i);
     ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
-    bool success = recycle_before_update_refs(r);
-    if (!success || (status == ShenandoahEarlyRecycleStatus::Retired_FWT)) {
+    if (status == ShenandoahEarlyRecycleStatus::Retired_FWT) {
       // We may overwrite the "last" tlab region when we insert r into retired range
       ShenandoahHeapRegion* overwrite_region = get_tlab_region(num_fwt_regions - (num_fwt_retired + num_shared_alloc + 1));
       insert_retired_region(r);
@@ -2888,8 +2705,8 @@ void ShenandoahFreeSet::recycle_collection_set() {
       num_fwt_retired++;
     } else {
       assert(status == ShenandoahEarlyRecycleStatus::Published_FWT, "Precondition");
-      // Decide whether this is TLAB or shared allocatable?
-      if (too_small_for_plab(r)) {
+      // Decide whether we need to retire this region
+      if (too_small_for_plab<true>(r)) {
         // We may overwrite the "last" tlab region when we insert r into retired range
         ShenandoahHeapRegion* overwrite_region = get_tlab_region(num_fwt_regions - (num_fwt_retired + num_shared_alloc + 1));
         r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Retired_FWT);
@@ -2898,7 +2715,8 @@ void ShenandoahFreeSet::recycle_collection_set() {
         set_tlab_region_slot(i--, overwrite_region);
         num_fwt_retired++;
       } else {
-        size_t potential_tlab_size = early_recycled_tlab_available_size(r);
+        // Decide whether this is TLAB or shared alloecatable?
+        size_t potential_tlab_size = fwt_tlab_available_size(r);
         if (potential_tlab_size >= PLAB::min_size()) {
           insert_tlab_region(r, potential_tlab_size);
           num_tlab++;
@@ -2932,10 +2750,48 @@ void ShenandoahFreeSet::recycle_collection_set() {
     log_info(gc)("Retired %zu FWT regions with capacity: %zu bytes, used: %zu bytes",
                  num_fwt_retired, num_fwt_retired * region_size_bytes, early_recycled_retired_used());
     log_info(gc)("Recycled %zu no-table regions with capacity %zu bytes, used: %zu",
-                 num_no_table, num_no_table * region_size_bytes, early_recycled_no_table_retired_used());
+                 num_no_fwt_regions, num_no_fwt_regions * region_size_bytes, early_recycled_no_table_retired_used());
   }
 }
 
+template <bool has_fwd_table>
+bool ShenandoahFreeSet::recycle_during_evacuation(ShenandoahHeapRegion *r) {
+  if (ShenandoahCSetAllocation) {
+    size_t region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
+    size_t available = region_size_bytes - byte_size(r->alloc_end<has_fwd_table>(), r->end());
+    bool reuse_body = available >= PLAB::min_size() * HeapWordSize;
+    r->recycle_early<has_fwd_table>(reuse_body);
+    if (!reuse_body) {
+      log_info(gc)(" %s region %zu has only %zu available, so not going to make this free: capacity: %zu, tail_bytes: %zu",
+                   r->is_young()? "young": "old", r->index(), available, r->capacity(), r->reserved_bytes<true>());
+      return false;
+    }
+    if (r->is_old()) {
+      // Move this region from OldCollector capacity to Mutator capacity.  Even if this region had not been totally consumed,
+      // since the region had been retired, it was treated as entirely used.
+      _partitions.decrease_used(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
+      _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
+      // Treat this as FREE until we allocate, at which time it becomes OLD_GENERATION or YOUNG_GENERATION
+      r->set_affiliation(ShenandoahAffiliation::FREE);
+    } else {
+      // Even if this region had not been totally consumed, since the region had been retired, it was treated as entirely used.
+      // We know this region was originally in Mutator partition since it is not old, and since it was retired.
+      _partitions.decrease_used(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
+      // We do not count early-recycled regions as part of partition accounting
+      _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
+      // Treat this as FREE until we allocate, at which time it becomes OLD_GENERATION or YOUNG_GENERATION
+      r->set_affiliation(ShenandoahAffiliation::FREE);
+    }
+    ShenandoahFreeSetPartitionId orig_partition = membership(r->index());
+    assert(orig_partition == ShenandoahFreeSetPartitionId::NotFree, "cset regions should be in the NotFree partition");
+    // Since orig_partition is NotFree, we don't have to adjust capacity, available, and used for orig_partition
+    return true;
+  } else {
+    return false;
+  }
+}
+
+#ifdef KELVIN_DEPRECATE
 bool ShenandoahFreeSet::recycle_before_update_refs(ShenandoahHeapRegion *r) {
   size_t available = r->capacity() - r->reserved_bytes();
   bool reuse_body = ShenandoahCSetAllocation && (available >= PLAB::min_size() * HeapWordSize);
@@ -2953,14 +2809,16 @@ bool ShenandoahFreeSet::recycle_before_update_refs(ShenandoahHeapRegion *r) {
       // since the region had been retired, it was treated as entirely used.
       _partitions.decrease_used(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
       _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
-      // In subsequent accounting, this region is treated as YOUNG
-      r->set_affiliation(ShenandoahAffiliation::YOUNG_GENERATION);
+      // Treat this region as FREE until first allocation, at which we establish an affiliation
+      r->set_affiliation(ShenandoahAffiliation::FREE);
     } else {
       // Even if this region had not been totally consumed, since the region had been retired, it was treated as entirely used.
       // We know this region was originally in Mutator partition since it is not old, and since it was retired.
       _partitions.decrease_used(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
       // We do not count early-recycled regions as part of partition accounting
       _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
+      // Treat this region as FREE until first allocation, at which we establish an affiliation
+      r->set_affiliation(ShenandoahAffiliation::FREE);
     }
     ShenandoahFreeSetPartitionId orig_partition = membership(r->index());
     assert(orig_partition == ShenandoahFreeSetPartitionId::NotFree, "cset regions should be in the NotFree partition");
@@ -2968,13 +2826,14 @@ bool ShenandoahFreeSet::recycle_before_update_refs(ShenandoahHeapRegion *r) {
     return true;
   }
 }
+#endif
 
-// This is called at the end of update refs.  We no longer need the forwarding table and
+// This is called at the end of update refs.  We no longer need the forwarding table and can allocate over its memory.
 void ShenandoahFreeSet::finish_recycle_of_one_cset_region(ShenandoahHeapRegion* r, size_t& released_regions,
                                                           size_t& released_bytes, size_t& emptied_regions,
                                                           size_t& early_recycled_allocation_regions) {
   ShenandoahFreeSetPartitionId p = _partitions.membership(r->index());
-  size_t tail = r->reserved_bytes();
+  size_t tail = r->was_early_recycled_with_fwd_table()? r->reserved_bytes<true>(): r->reserved_bytes<false>();
   size_t region_free = r->free();
   assert(tail <= region_free, "Region free is how much memory can be allocated in this region after repurposing the fwt");
   assert(p == ShenandoahFreeSetPartitionId::NotFree, "Early recycled regions are not in free-set partitions");
@@ -3777,6 +3636,23 @@ static int compare_by_increasing_live(ShenandoahHeapRegion* a, ShenandoahHeapReg
   }
 }
 
+static int compare_by_increasing_mark_words(ShenandoahHeapRegion* a, ShenandoahHeapRegion* b) {
+  uint32_t a_marks = a->get_mark_words<false>();
+  uint32_t b_marks = b->get_mark_words<false>();
+  if (a_marks > b_marks) {
+    return 1;
+  } else if (a_marks < b_marks) {
+    return -1;
+  } else {
+    return 0;
+  }
+}
+
+void ShenandoahFreeSet::sort_early_recycle_no_table_for_update_refs(size_t num_no_fwt_regions) {
+  QuickSort::sort<ShenandoahHeapRegion*>(_early_recycled_no_table_retired_regions,
+                                         num_no_fwt_regions, compare_by_increasing_mark_words);
+}
+
 // This sorts regions in order of increasing live data
 void ShenandoahFreeSet::sort_early_recycle_for_evac(size_t cset_region_count) {
   __my_private_ctx = ShenandoahHeap::heap()->marking_context();
@@ -3788,20 +3664,16 @@ void ShenandoahFreeSet::sort_early_recycle_for_evac(size_t cset_region_count) {
 // all cset regions.
 //
 // We also initialize _early_recycled_no_table_regions here, because this is used in the first stage of recycle_collection_set(),
-// before it knows the number of no-table regions.
+// before we know the number of no-table regions.
+//
+// This initialization enables the following operations:
+//   set_tlab_region_slot(slot_no, heap_region_ptr)
+//   get_tlab_region(slot_no)
+//   save_no_table_region(index_from_end, heap_region_ptr)
 void ShenandoahFreeSet::preinitialize_recycled_regions_array(size_t cset_regions) {
   size_t total_regions = _heap->num_regions();
-
-  // We over-budget the regions_count for both ranges.  These ranges may overlap if cset_regions > half total_regions.
-  // As one range grows, the other shrinks. We are careful in recycle_collection_set() to avoid corruption between the
-  // two representations.
   _early_recycled_tlab_regions = _early_recycled_regions;
-  _early_recycled_tlab_regions_data = _early_recycled_regions_data;
-  _early_recycled_tlab_regions_count = cset_regions;
-
-  _early_recycled_no_table_regions = &_early_recycled_regions[total_regions - 1];
-  _early_recycled_no_table_regions_data = &_early_recycled_regions_data[total_regions - 1];
-  _early_recycled_no_table_regions_count = cset_regions;
+  _early_recycled_no_table_regions_end = &_early_recycled_regions[total_regions - 1];
 }
 
 // This initializes indexes that provide access to this shared array. It does not touch content of array.
@@ -3816,15 +3688,6 @@ void ShenandoahFreeSet::initialize_recycled_region_arrays(size_t fwd_table_regio
   _early_recycled_tlab_regions_count = 0;
   _early_recycled_tlab_used = 0;
 
-  // _early_recycled_no_table_regions and _early_recycled_no_table_regions_data initialized in preinitialize_recycled_regions_array
-  _early_recycled_no_table_regions_count = 0;
-  _early_recycled_no_table_used = 0;
-
-  _early_recycled_no_table_retired_regions = &_early_recycled_regions[total_regions - no_table_regions];
-  // Retired regions have no need for regions_data.
-  _early_recycled_no_table_retired_regions_count = 0;
-  _early_recycled_no_table_retired_used = 0;
-
   _early_recycled_shared_alloc_regions = &_early_recycled_regions[total_regions - (no_table_regions + 1)];
   _early_recycled_shared_alloc_regions_data = &_early_recycled_regions_data[total_regions - (no_table_regions + 1)];
   _early_recycled_shared_alloc_regions_count = 0;
@@ -3835,6 +3698,32 @@ void ShenandoahFreeSet::initialize_recycled_region_arrays(size_t fwd_table_regio
   _early_recycled_retired_regions = &_early_recycled_regions[fwt_midpoint];
   _early_recycled_retired_regions_count = 0;
   _early_recycled_retired_used = 0;
+
+  _early_recycled_no_table_regions = &_early_recycled_regions[total_regions - no_table_regions];
+  _early_recycled_no_table_regions_data = &_early_recycled_regions_data[total_regions - no_table_regions];
+  _early_recycled_no_table_regions_count = 0;
+  _early_recycled_no_table_used = 0;
+  _early_recycled_no_table_total_regions_count = no_table_regions;
+
+  size_t initial_active_no_table_regions =
+    (no_table_regions >= TargetNumActiveNoTableRegions)? TargetNumActiveNoTableRegions: no_table_regions;
+
+  for (size_t i = 0; i < initial_active_no_table_regions; i++) {
+    // Reaches beyond the active regions
+    ShenandoahHeapRegion* r = get_no_table_region(i);
+    assert(r->was_early_recycled_without_fwd_table(), "Precondition");
+    assert(r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Prepared_NO_FWT,
+           "No no-table retirement or allocations during evacuation");
+    assert(r->top() == r->bottom(), "Expecting virgin no-table region here");
+    size_t size = scan_reuse_gap(r, r->top(), PLAB::min_size());
+    insert_no_table_region(r, size);
+  }
+  assert(num_no_table_regions() == initial_active_no_table_regions, "Sanity");
+
+  _early_recycled_no_table_retired_regions = &_early_recycled_no_table_regions[initial_active_no_table_regions];
+  _early_recycled_no_table_retired_regions_count = 0;
+  _early_recycled_no_table_retired_used = 0;
+
 #ifdef KELVIN_DEBUG
   log_info(gc)("after initialize, tlab_regions: " PTR_FORMAT ", no_table_regions: " PTR_FORMAT
                ", no_table_retired: " PTR_FORMAT ", shared_alloc: " PTR_FORMAT ", fwt_retired: " PTR_FORMAT,
@@ -3842,22 +3731,7 @@ void ShenandoahFreeSet::initialize_recycled_region_arrays(size_t fwd_table_regio
                p2i(_early_recycled_no_table_retired_regions), p2i(_early_recycled_shared_alloc_regions),
                p2i(_early_recycled_retired_regions));
 #endif
-
 }
-
-
-#ifdef DMITRY_BUILD
-void ShenandoahFreeSet::initialize_recycled_region_arrays() {
-  _early_recycled_tlab_regions_count = 0;
-  _early_recycled_tlab_used = 0;
-
-  _early_recycled_shared_alloc_regions_count = 0;
-  _early_recycled_shared_alloc_used = 0;
-
-  _early_recycled_retired_regions_count = 0;
-  _early_recycled_retired_used = 0;
-}
-#endif
 
 void ShenandoahFreeSet::clear_early_recycling_totals() {
   _early_recycled_tlab_regions_count = 0;
@@ -3913,12 +3787,12 @@ void ShenandoahFreeSet::insert_tlab_region(ShenandoahHeapRegion* r, size_t max_t
 #define KELVIN_DEBUG_USED
 #ifdef KELVIN_DEBUG_USED
   log_info(gc)("insert_no_tlab_region(%zu, max_tlab_size: %zu) used_with_reserve: %zu, yielding _early_recycled_tlab_used: %zu",
-               r->index(), max_tlab_size, r->used_with_reserve(), _early_recycled_tlab_used + r->used_with_reserve());
+               r->index(), max_tlab_size, r->used_with_reserve<true>(), _early_recycled_tlab_used + r->used_with_reserve<true>());
 #endif
   if (_early_recycled_tlab_regions + _early_recycled_tlab_regions_count + 1 >= _early_recycled_retired_regions) {
     shift_retired_regions_to_higher_address();
   }
-  _early_recycled_tlab_used += r->used_with_reserve();
+  _early_recycled_tlab_used += r->used_with_reserve<true>();
   set_tlab_region_slot(_early_recycled_tlab_regions_count, r);
   _early_recycled_tlab_regions_data[_early_recycled_tlab_regions_count++] = max_tlab_size;
   heapify_upward<true, false>(_early_recycled_tlab_regions, _early_recycled_tlab_regions_data,
@@ -3929,9 +3803,9 @@ void ShenandoahFreeSet::remove_tlab_region(size_t index) {
   ShenandoahHeapRegion* r = get_tlab_region(index);
 #ifdef KELVIN_DEBUG_USED
   log_info(gc)("remove_tlab_region(%zu) used_with_reserve: %zu, yielding _early_recycled_tlab_used: %zu",
-               r->index(), r->used_with_reserve(), _early_recycled_tlab_used - r->used_with_reserve());
+               r->index(), r->used_with_reserve<true>(), _early_recycled_tlab_used - r->used_with_reserve<true>());
 #endif
-  _early_recycled_tlab_used -= r->used_with_reserve();
+  _early_recycled_tlab_used -= r->used_with_reserve<true>();
   if (index == _early_recycled_tlab_regions_count - 1) {
     // Removing the last entry in the partition is easy.  Just decrement the count.
     _early_recycled_tlab_regions_count--;
@@ -3947,17 +3821,18 @@ void ShenandoahFreeSet::remove_tlab_region(size_t index) {
   }
 }
 
-void ShenandoahFreeSet::insert_no_table_region(ShenandoahHeapRegion* r, size_t marks_per_4096B) {
-  size_t shared_allocatable_words = (r->end() - r->top()) - r->reserved_bytes() / HeapWordSize;
+void ShenandoahFreeSet::insert_no_table_region(ShenandoahHeapRegion* r, size_t available_in_gap) {
+  size_t shared_allocatable_words = (r->end() - r->top()) - r->reserved_bytes<false>() / HeapWordSize;
 #define KELVIN_DEBUG_USED
 #ifdef KELVIN_DEBUG_USED
-  log_info(gc)("insert_no_table_region(%zu, density: %zu) used_with_reserve: %zu, yielding _early_recycled_to_table_used: %zu",
-               r->index(), marks_per_4096B, r->used_with_reserve(), _early_recycled_no_table_used + r->used_with_reserve());
+  log_info(gc)("insert_no_table_region(%zu, available: %zu) used_with_reserve: %zu, yielding _early_recycled_to_table_used: %zu",
+               r->index(), available_in_gap, r->used_with_reserve<false>(),
+               _early_recycled_no_table_used + r->used_with_reserve<false>());
 #endif
-  _early_recycled_no_table_used += r->used_with_reserve();
+  _early_recycled_no_table_used += r->used_with_reserve<false>();
   set_no_table_region_slot(_early_recycled_no_table_regions_count, r);
-  _early_recycled_no_table_regions_data[-_early_recycled_no_table_regions_count++] = marks_per_4096B;
-  heapify_upward<false, true>(_early_recycled_no_table_regions, _early_recycled_no_table_regions_data,
+  _early_recycled_no_table_regions_data[_early_recycled_no_table_regions_count++] = available_in_gap;
+  heapify_upward<true, false>(_early_recycled_no_table_regions, _early_recycled_no_table_regions_data,
                               _early_recycled_no_table_regions_count - 1, _early_recycled_no_table_regions_count);
 }
 
@@ -3966,20 +3841,20 @@ void ShenandoahFreeSet::remove_no_table_region(size_t index) {
 #define KELVIN_DEBUG_USED
 #ifdef KELVIN_DEBUG_USED
   log_info(gc)("remove_no_table_region(%zu) used_with_reserve: %zu, yielding _early_recycled_to_table_used: %zu",
-               r->index(), r->used_with_reserve(), _early_recycled_no_table_used - r->used_with_reserve());
+               r->index(), r->used_with_reserve<false>(), _early_recycled_no_table_used - r->used_with_reserve<false>());
 #endif
-  _early_recycled_no_table_used -= r->used_with_reserve();
+  _early_recycled_no_table_used -= r->used_with_reserve<false>();
   if (index == _early_recycled_no_table_regions_count - 1) {
     // Removing the last entry in the partition is easy.  Just decrement the count.
     _early_recycled_no_table_regions_count--;
   } else {
     // Move the last entry into position of the removed entry. Then heapify downward and upward.
     _early_recycled_no_table_regions_count--;
-    set_no_table_region_slot(index, _early_recycled_no_table_regions[-_early_recycled_no_table_regions_count]);
-    _early_recycled_no_table_regions_data[-index] = _early_recycled_no_table_regions_data[-_early_recycled_no_table_regions_count];
-    heapify_downward<false, true>(_early_recycled_no_table_regions, _early_recycled_no_table_regions_data,
+    set_no_table_region_slot(index, _early_recycled_no_table_regions[_early_recycled_no_table_regions_count]);
+    _early_recycled_no_table_regions_data[index] = _early_recycled_no_table_regions_data[_early_recycled_no_table_regions_count];
+    heapify_downward<true, false>(_early_recycled_no_table_regions, _early_recycled_no_table_regions_data,
                                   index, _early_recycled_no_table_regions_count);
-    heapify_upward<false, true>(_early_recycled_no_table_regions, _early_recycled_no_table_regions_data,
+    heapify_upward<true, false>(_early_recycled_no_table_regions, _early_recycled_no_table_regions_data,
                                 index, _early_recycled_no_table_regions_count);
   }
 }
@@ -4127,7 +4002,7 @@ void ShenandoahFreeSet::heapify_downward(ShenandoahHeapRegion** base_region, siz
 }
 
 void ShenandoahFreeSet::insert_shared_alloc_region(ShenandoahHeapRegion* r) {
-  size_t shared_allocatable_words = (r->end() - r->top()) - r->reserved_bytes() / HeapWordSize;
+  size_t shared_allocatable_words = (r->end() - r->top()) - r->reserved_bytes<true>() / HeapWordSize;
   if (_early_recycled_shared_alloc_regions - _early_recycled_shared_alloc_regions_count <=
       _early_recycled_retired_regions + _early_recycled_retired_regions_count) {
     shift_retired_regions_to_lower_address();
@@ -4135,9 +4010,9 @@ void ShenandoahFreeSet::insert_shared_alloc_region(ShenandoahHeapRegion* r) {
 #define KELVIN_DEBUG_EARLY_USED
 #ifdef KELVIN_DEBUG_EARLY_USED
   log_info(gc)("insert_shared_alloc_region(%zu), region has used_with_reserve: %zu, accumulating to _early_recycled_shared_alloc_used: %zu",
-               r->index(), r->used_with_reserve(), _early_recycled_shared_alloc_used + r->used_with_reserve());
+               r->index(), r->used_with_reserve<true>(), _early_recycled_shared_alloc_used + r->used_with_reserve<true>());
 #endif
-  _early_recycled_shared_alloc_used += r->used_with_reserve();
+  _early_recycled_shared_alloc_used += r->used_with_reserve<true>();
   set_shared_alloc_region_slot(_early_recycled_shared_alloc_regions_count, r);
   _early_recycled_shared_alloc_regions_data[-_early_recycled_shared_alloc_regions_count++] = shared_allocatable_words;
   heapify_upward<true, true>(_early_recycled_shared_alloc_regions, _early_recycled_shared_alloc_regions_data,
@@ -4148,10 +4023,10 @@ void ShenandoahFreeSet::remove_shared_alloc_region(size_t index) {
   ShenandoahHeapRegion* r = get_shared_alloc_region(index);
 #ifdef KELVIN_DEBUG_EARLY_USED
   log_info(gc)("remove_shared_alloc_region(%zu), region has used_with_reserve: %zu, subtracting from _early_recycled_shared_alloc_used: %zu",
-               r->index(), r->used_with_reserve(), _early_recycled_shared_alloc_used - r->used_with_reserve());
+               r->index(), r->used_with_reserve<true>(), _early_recycled_shared_alloc_used - r->used_with_reserve<true>());
 #endif
 
-  _early_recycled_shared_alloc_used -= r->used_with_reserve();
+  _early_recycled_shared_alloc_used -= r->used_with_reserve<true>();
   if (index == _early_recycled_shared_alloc_regions_count - 1) {
     // Removing the last entry in the partition is easy.  Just decrement the count.
     _early_recycled_shared_alloc_regions_count--;
@@ -4174,25 +4049,62 @@ void ShenandoahFreeSet::insert_retired_region(ShenandoahHeapRegion* r) {
     shift_retired_regions_to_lower_address();
   }
   _early_recycled_retired_regions[_early_recycled_retired_regions_count++] = r;
-  _early_recycled_retired_used += r->used_with_reserve();
+  _early_recycled_retired_used += r->used_with_reserve<true>();
 }
 
 void ShenandoahFreeSet::insert_no_table_retired_region(ShenandoahHeapRegion* r) {
-  _early_recycled_no_table_retired_regions[_early_recycled_no_table_retired_regions_count++] = r;
-  _early_recycled_no_table_retired_used += r->used_with_reserve();
+  size_t index = _early_recycled_no_table_retired_regions_count++;
+  // If the retired segment is full, grow the retired segment at its front.
+  if (_early_recycled_no_table_retired_regions + index >= _early_recycled_no_table_regions_end) {
+    _early_recycled_no_table_retired_regions--;
+    _early_recycled_no_table_retired_regions[0] = r;
+  } else {
+    _early_recycled_no_table_retired_regions[index] = r;
+  }
+  _early_recycled_no_table_retired_used += r->used_with_reserve<false>();
 }
 
 // Find a gap of memory between from and r->alloc_end() that is at least floor words large.  Return the
 // size of the gap, in words.  If the search for a sufficiently large gap fails, and there was not even a gap
-// large enough to hold a min_fill_size() object, park the cursor at end of allocatable memory.
+// large enough to hold a min_fill_size() object, park the cursor at end of allocatable memory so we can retire this
+// region.
 size_t ShenandoahFreeSet::scan_reuse_gap(ShenandoahHeapRegion* r, HeapWord* from, size_t floor) {
+  assert(r->was_early_recycled_without_fwd_table(), "Reuse gaps are for no-table recycling only");
   ShenandoahMarkingContext* ctx = _heap->marking_context();
-  HeapWord* const limit = r->alloc_end();
+  HeapWord* const limit = r->alloc_end<false>();
   HeapWord* p = from;
   if (p < r->top()) {
     p = r->top();
   }
   size_t largest_gap = 0;
+  while (true) {
+    HeapWord* const end = ctx->get_next_marked_addr_ignore_tams(p, limit);
+    if (end == p) {
+      // Cannot allocate here because p is a marked addr
+      HeapWord* const next_p = ctx->get_next_unmarked_addr_ignore_tams(p, limit);
+      continue;
+    }
+    size_t const gap = align_down(size_t(end - p), (size_t)MinObjAlignment);
+    // There are gap words between current value of p and next marked address.
+    if (gap >= floor) {
+      // Since the gap >= floor, remember where it is in the cache and return the available size.
+      r->set_reuse_gap(p, gap);
+      return gap;
+    }
+    if (gap > largest_gap) {
+      largest_gap = gap;
+    }
+    // This gap was smaller than floor.  Advance p (without limit) in search of a larger gap.
+    p = end;
+  }
+  if (largest_gap < ShenandoahHeap::min_fill_size()) {
+    // We couldn't find memory even for a minimum-sized object.
+    // Park cursor at end of alloctable so we can retire this region without further search efforts.
+    // Leave top undisturbed so we can allocate over this dense space after update refs.
+    r->set_reuse_gap(limit, 0);
+  }
+  return 0;
+
   while (p < limit) {
     HeapWord* const end = ctx->get_next_marked_addr_ignore_tams(p, limit);
     if (end == p) {
@@ -4215,8 +4127,9 @@ size_t ShenandoahFreeSet::scan_reuse_gap(ShenandoahHeapRegion* r, HeapWord* from
     p = end;
   }
   if (largest_gap < ShenandoahHeap::min_fill_size()) {
-    // We couldn't findmemory even for a minimum-sized object.
+    // We couldn't find memory even for a minimum-sized object.
     // Park cursor at end of alloctable so we can retire this region without further search efforts.
+    // Leave top undisturbed so we can allocate over this dense space after update refs.
     r->set_reuse_gap(limit, 0);
   }
   return 0;
@@ -4227,9 +4140,9 @@ size_t ShenandoahFreeSet::scan_reuse_gap(ShenandoahHeapRegion* r, HeapWord* from
 size_t ShenandoahFreeSet::reuse_gap_cached(ShenandoahHeapRegion* r, size_t min_size) {
   HeapWord* const top = r->top();
   HeapWord* const gap_start = r->reuse_gap_start();
-  HeapWord* const gap_end = r->reuse_gap_end();
-  if (gap_start != nullptr && gap_start >= top && gap_end > gap_start) {
-    size_t const aligned_size = align_down(size_t(gap_end - gap_start), (size_t)MinObjAlignment);
+  if (gap_start != nullptr && gap_start >= top) {
+    uint32_t gap_size = r->reuse_gap_size();
+    size_t const aligned_size = align_down(size_t(gap_size), (size_t)MinObjAlignment);
     if (aligned_size >= min_size) {
       return aligned_size;
     }
@@ -4237,87 +4150,85 @@ size_t ShenandoahFreeSet::reuse_gap_cached(ShenandoahHeapRegion* r, size_t min_s
   return 0;
 }
 
-// Return the size of the cached reuse gap if it is aat least min_size large, refreshing the cached reuse gap if necessary.
+// Return the size of the cached reuse gap if it is at least min_size large, refreshing the cached reuse gap if necessary.
 size_t ShenandoahFreeSet::prepare_reuse_gap(ShenandoahHeapRegion* r, size_t min_size) {
-  assert(r->was_early_recycled(), "Precondition");
+  assert(r->was_early_recycled_without_fwd_table(), "Reuse gaps are for no-table early recycling");
   size_t const cached = reuse_gap_cached(r, min_size);
   if (cached != 0) {
     return cached;
   }
   HeapWord* const gap_start = r->reuse_gap_start();
-  if (gap_start != nullptr && gap_start >= r->alloc_end()) {
+  if (gap_start != nullptr && gap_start >= r->alloc_end<false>()) {
     return 0;
   }
   return scan_reuse_gap(r, r->top(), min_size);
 }
 
-void ShenandoahFreeSet::commit_reuse_alloc(ShenandoahHeapRegion* r, HeapWord* gap_start, size_t gap_words,
-                                           size_t alloc_words, bool is_tlab_region) {
+void ShenandoahFreeSet::commit_reuse_alloc(ShenandoahHeapRegion* r, HeapWord* gap_start, size_t gap_words, size_t alloc_words) {
   assert(r->is_young(), "Early-recycled regions are set young at recycle");
-  size_t const used_before = r->used_with_reserve();
+  assert(r->was_early_recycled_without_fwd_table(), "Precondition");
+  size_t const used_before = r->used_with_reserve<false>();
   HeapWord* const new_top = gap_start + alloc_words;
   // no filler - below-top is not walked as raw oops.
   r->set_top(new_top);
   // Advance the cursor.
   r->set_reuse_gap(new_top, gap_words - alloc_words);
-  size_t const used_delta = r->used_with_reserve() - used_before;
-  if (is_tlab_region) {
-    increase_early_recycled_tlab_regions_used(used_delta);
-  } else {
-    increase_early_recycled_shared_alloc_regions_used(used_delta);
-  }
+  size_t const used_delta = r->used_with_reserve<false>() - used_before;
+  increase_early_recycled_no_fwt_regions_used(used_delta);
   log_debug(gc, alloc)("Reuse (lazy) allocated %zu words at " PTR_FORMAT " in region %zu gap=[" PTR_FORMAT ", " PTR_FORMAT ")",
                        alloc_words, p2i(gap_start), r->index(), p2i(gap_start), p2i(gap_start + gap_words));
 }
 
-// Return size in words of the region's usable reuse gap, or 0 if none. May be sub-PLAB (shared-only).
-size_t ShenandoahFreeSet::early_recycled_tlab_available_size(ShenandoahHeapRegion* r) {
-  // This is temporary fixup code to patch up some confusing logic.  If region r was recycled with tlab, we do not use the
-  // gap cursor.  Kelvin expects that in a future version of this code, no-table recycled regions do not call this API.
-  if (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Published_FWT) {
-    size_t largest_tlab_seen = 0;
-    HeapWord* largest_start = nullptr;
-    HeapWord* alloc_limit = r->alloc_end();
-    HeapWord* orig_top = r->top();
-    const size_t min_fill = ShenandoahHeap::min_fill_size();
-    ShenandoahMarkingContext* ctx = _heap->marking_context();
-    for (size_t pad = 0; pad <= ShenandoahCSetAllocationMaxTLABPad; pad++) {
-      HeapWord* candidate_start = orig_top + pad;
-      if (candidate_start >= alloc_limit) {
-        break;
-      }
-      // Mirror try_allocate_TLAB_in_early_recycled(): in FWT mode a TLAB cannot start at pad in [1, min_fill].
-      if ((pad == 0) || (pad >= min_fill)) {
-        if (!ctx->is_marked_ignore_tams(candidate_start)) {
-          // Kelvin TODO: Keep track of next_marked_addr in a field of _u._fwt
-          HeapWord* end_of_candidate_tlab = ctx->get_next_marked_addr_ignore_tams(candidate_start, alloc_limit);
-          size_t candidate_tlab_size = end_of_candidate_tlab - candidate_start;
-          // Mirror the carve's rounding.
-          candidate_tlab_size = align_down(candidate_tlab_size, (size_t) MinObjAlignment);
-          if (candidate_tlab_size >= PLAB::min_size()) {
-            return candidate_tlab_size;
-          }
-          // Skip to next open span: pad + candidate_lab_size points to next object start or alloc_limit.
-          // When we increment pad at top of loop, we will point to the word following next marked object.
-          pad += candidate_tlab_size;
-        }
-      } // (pad != 0) && (pad < min_fill)
-    } // end of for loop
-    return 0;
-  } else {
-    // This is no-table reuse code.  Find a gap suitable at least for shared
-    return prepare_reuse_gap(r, ShenandoahHeap::min_fill_size());
+// Return the size of the first uninterrupted span of allocatable tlab memory within ShenandoahCSetAllocationMaxTLABPad of
+// first unmarked word or zero if none found. Has the side effect of incrementing top to first unmarked word if it was not
+// already pointing to an unmarked word.  If top is incremented, it is incremented by at least min_fill_size().
+size_t ShenandoahFreeSet::fwt_tlab_available_size(ShenandoahHeapRegion* r) {
+  assert(r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Published_FWT, "Precondition");
+  ShenandoahMarkingContext* ctx = _heap->marking_context();
+  const size_t min_fill = ShenandoahHeap::min_fill_size();
+  HeapWord* top = r->top();
+  HeapWord* alloc_limit = r->alloc_end<true>();
+  // Advance top to first unmarked that satisfies min_fill. This is first potential allocation spot for either TLAB
+  // or shared alloc.
+  if (ctx->is_marked_ignore_tams(top)) {
+    top += min_fill;
+    if (ctx->is_marked_ignore_tams(top)) {
+      top = ctx->get_next_unmarked_addr_ignore_tams(top, alloc_limit);
+    }
+    r->set_top(top);
   }
+
+  HeapWord* next_candidate_start = top;
+  for (size_t pad = 0; pad <= ShenandoahCSetAllocationMaxTLABPad; ) {
+    HeapWord* candidate_start = next_candidate_start;
+    HeapWord* end_of_allocatable = ctx->get_next_marked_addr_ignore_tams(candidate_start, alloc_limit);
+    if (pad == 0) {
+      r->set_next_conflict(end_of_allocatable);
+    }
+    size_t candidate_tlab_size = end_of_allocatable - candidate_start;
+    // Mirror the carve's rounding.
+    candidate_tlab_size = align_down(candidate_tlab_size, (size_t) MinObjAlignment);
+    if (candidate_tlab_size >= PLAB::min_size()) {
+      return candidate_tlab_size;
+    }
+    next_candidate_start = ctx->get_next_unmarked_addr_ignore_tams(end_of_allocatable + 1, alloc_limit);
+    if (next_candidate_start >= alloc_limit) {
+      return 0;
+    }
+    pad = next_candidate_start - top;
+  }
+  return 0;
 }
 
 // Retire when no PLAB-sized tail remains, migrate to the tlab heap when it can still host a LAB,
 // else keep it in the shared-alloc heap.
 void ShenandoahFreeSet::reclassify_shared_alloc_region(ShenandoahHeapRegion* r, size_t idx) {
-  if (too_small_for_plab(r)) {
+  assert(r->was_early_recycled_with_fwd_table(), "Precondition");
+  if (too_small_for_plab<true>(r)) {
     remove_shared_alloc_region(idx);
     insert_retired_region(r);
   } else {
-    size_t potential_tlab_size = early_recycled_tlab_available_size(r);
+    size_t potential_tlab_size = fwt_tlab_available_size(r);
     if (potential_tlab_size >= PLAB::min_size()) {
       remove_shared_alloc_region(idx);
       insert_tlab_region(r, potential_tlab_size);
@@ -4344,7 +4255,9 @@ void ShenandoahFreeSet::reclassify_shared_alloc_region(ShenandoahHeapRegion* r, 
 
 void ShenandoahFreeSet::reclassify_tlab_region(ShenandoahHeapRegion* r, size_t idx,
                                                size_t original_tlab_size, size_t new_tlab_size) {
-  if (too_small_for_plab(r)) {
+  assert(r->was_early_recycled_with_fwd_table(), "Precondition");
+  ShenandoahMarkingContext* ctx = _heap->marking_context();
+  if (too_small_for_plab<true>(r)) {
     remove_tlab_region(idx);
     insert_retired_region(r);
   } else {
@@ -4395,7 +4308,7 @@ HeapWord* ShenandoahFreeSet::try_allocate_shared_from_early_recycled(ShenandoahA
     if (result != nullptr) { // Successful allocation.
       req.set_actual_size(req.size());
       req.set_waste(result - orig_top);
-      overwrite_shared_alloc_region_data(i, r->alloc_end() - r->top());
+      overwrite_shared_alloc_region_data(i, r->alloc_end<true>() - r->top());
       reclassify_shared_alloc_region(r, i);
       // Note: Since the current implementation only supports Mutator allocations, there's no need to register
       //  objects or clear remembered set cards.  Usage has been adjusted by try_allocate_shared_in_early_recycled().
@@ -4418,7 +4331,7 @@ HeapWord* ShenandoahFreeSet::try_allocate_shared_from_early_recycled(ShenandoahA
     bool should_retire;
     HeapWord* result = try_allocate_shared_in_early_recycled(r, req.size(), should_retire, true /* is_tlab_region */);
     if (result != nullptr) { // Successful allocation.
-      size_t potential_tlab_size = early_recycled_tlab_available_size(r);
+      size_t potential_tlab_size = fwt_tlab_available_size(r);
       size_t original_tlab_size = overwrite_tlab_region_data(i - 1, potential_tlab_size);
       reclassify_tlab_region(r, i - 1, original_tlab_size, potential_tlab_size);
       // Note: Since the current implementation only supports Mutator allocations, there's no need to register
@@ -4457,7 +4370,7 @@ HeapWord* ShenandoahFreeSet::try_allocate_lab_from_early_recycled(ShenandoahAllo
       if (result == nullptr) {
         return nullptr;
       }
-      size_t potential_tlab_size = early_recycled_tlab_available_size(r);
+      size_t potential_tlab_size = fwt_tlab_available_size(r);
       size_t original_tlab_size = overwrite_tlab_region_data(i - 1, potential_tlab_size);
       reclassify_tlab_region(r, i, original_tlab_size, potential_tlab_size);
       // Note: Since the current implementation only supports Mutator allocations, there's no need to register
@@ -4475,7 +4388,7 @@ HeapWord* ShenandoahFreeSet::try_allocate_lab_from_early_recycled(ShenandoahAllo
       size_t actual_size;
       HeapWord* result = try_allocate_TLAB_in_early_recycled(r, req, actual_size);
       if (result != nullptr) {
-        size_t potential_tlab_size = early_recycled_tlab_available_size(r);
+        size_t potential_tlab_size = fwt_tlab_available_size(r);
         size_t original_tlab_size = overwrite_tlab_region_data(i - 1, potential_tlab_size);
         reclassify_tlab_region(r, i, original_tlab_size, potential_tlab_size);
         // Note: Since the current implementation only supports Mutator allocations, there's no need to register
@@ -4495,85 +4408,233 @@ HeapWord* ShenandoahFreeSet::try_allocate_lab_from_early_recycled(ShenandoahAllo
 // Returns address of TLAB, overwrites size argument, and adjusts top() if allocation is successful.
 // Returns nullptr without modifying size or top() if allocation fails.
 HeapWord* ShenandoahFreeSet::try_allocate_TLAB_in_early_recycled(ShenandoahHeapRegion* r,
-                                                                 const ShenandoahAllocRequest& req, size_t& size) {
+                                                                 ShenandoahAllocRequest& req, size_t& size) {
   assert(req.is_lab_alloc(), "Precondition");
-  assert(r->was_early_recycled(), "Precondition");
-  assert(!req.is_gc_alloc(), "We do not YET recycle cset regions during evacuation");
-  const size_t min_fill       = ShenandoahHeap::min_fill_size();
+  assert(r->was_early_recycled_with_fwd_table(), "Precondition");
+  assert(!req.is_gc_alloc(), "GC allocs follow a different path");
   const size_t min_size       = req.min_size();
   const size_t max_size       = req.size();
 
-  const size_t available = prepare_reuse_gap(r, min_fill);
-  if (available < min_size) {
-    // Cached gap is too small, leave it for a smaller request.
-    return nullptr;
+  HeapWord* top = r->top();
+  HeapWord* alloc_limit = r->alloc_end<true>();
+  HeapWord* conflict = r->get_next_conflict<true>();
+  HeapWord* result = nullptr;;
+  ShenandoahMarkingContext* ctx = nullptr;
+  assert((top < conflict) && (top + PLAB::min_size() <= conflict), "Invariant");
+  if (top + min_size <= conflict) {
+    // allocate in this region
+    if (top + max_size <= conflict) {
+      size = max_size;
+    } else {
+      size = conflict - top;
+    }
+    result = top;
+    HeapWord* candidate_top = result + size;
+    if (candidate_top > conflict) {
+      ShenandoahMarkingContext* const ctx = _heap->marking_context();
+      conflict = ctx->get_next_marked_addr_ignore_tams(candidate_top, alloc_limit);
+      r->set_next_conflict<true>(conflict);
+    }
+    if (candidate_top == conflict) {
+      if (ctx == nullptr) {
+        ctx = _heap->marking_context();
+      }
+      const size_t min_fill = ShenandoahHeap::min_fill_size();
+      HeapWord* new_top = candidate_top + min_fill;
+      conflict = ctx->get_next_marked_addr_ignore_tams(new_top, alloc_limit);
+      if (new_top >= conflict) {
+        new_top = ctx->get_next_unmarked_addr_ignore_tams(new_top + 1, alloc_limit);
+        conflict = ctx->get_next_marked_addr_ignore_tams(new_top, alloc_limit);
+      }
+      // Waste comes after the allocation, because we align top to avoid mark-word conflicts.
+      req.set_waste(new_top - candidate_top);
+      r->set_top(new_top);
+      r->set_next_conflict<true>(conflict);
+    } else {
+      r->set_top(candidate_top);
+      req.set_waste(0);
+    }
+    req.set_actual_size(size);
   }
-  HeapWord* const gap_start = r->reuse_gap_start();
-  size = MIN2(max_size, available);
-  commit_reuse_alloc(r, gap_start, available, size, true /* is_tlab_region */);
-  return gap_start;
+  return result;
 }
 
-// Returns address of allocated object and adjusts top() if allocation is successful.
+// Returns address of allocated object and adjusts top() if allocation is successful. Padding may be inserted following
+// allocated memory in order to assure that top() points to unmarked memory.
 // Returns nullptr without modifying top() if allocation fails.
 HeapWord* ShenandoahFreeSet::try_allocate_shared_in_early_recycled(ShenandoahHeapRegion* r, size_t size,
                                                                    bool& should_retire, bool is_tlab_region) {
-  assert(r->was_early_recycled(), "Precondition");
-  // This is temporary fixup code to patch up some confusing logic.  If region r was recycled with tlab, we do not use the
-  // gap cursor.  Kelvin expects that in a future version of this code, no-table recycled regions do not call this API.
-  should_retire = false;
-  if (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Published_FWT) {
-    const size_t    min_fill  = ShenandoahHeap::min_fill_size();
-    HeapWord* const alloc_limit = r->alloc_end();
-    HeapWord* orig_top = r->top();
-    ShenandoahMarkingContext* ctx = _heap->marking_context();
-    HeapWord* candidate_limit = alloc_limit - size;
-    for (size_t pad = 0; true; pad++) {
-      // KELVIN TODO: use ctx->get_first_unmarked(); with this, we can provide more accelerated retirement if no unmarked.
-      HeapWord* candidate_start = orig_top + pad;
-      if (candidate_start > candidate_limit) {
-        if ((pad > 0) && (size <= min_fill)) {
-          // KELVIN TODO: if get_first_unmarked() is too close to alloc_end, this is when we set should_retire to true.
-          // also, want to cache the result of get_first_unmarked so we don't have to recompute it.
-          should_retire = true;
-        }
-        break;
-      } else if ((pad == 0) || (pad >= min_fill)) {
-        // KELVIN TODO: When we placed this region into the tlab-alloc set, we already figured out how much pad I need.
-        //              Remember the cached gap to avoid this loop.  Borrow from the approach Dmitry designed for no-table
-        //              allocation gap cache..
-        if (!ctx->is_marked_ignore_tams(candidate_start)) {
-          // This assignment may be redundant. Maybe we can optimize.
-          r->set_affiliation(ShenandoahAffiliation::YOUNG_GENERATION);
-          size_t used_before = r->used_with_reserve();
-          r->set_top(orig_top + size + pad);
-          size_t used_delta = r->used_with_reserve() - used_before;
-          if (is_tlab_region) {
-            increase_early_recycled_tlab_regions_used(used_delta);
-          } else {
-            increase_early_recycled_shared_alloc_regions_used(used_delta);
-          }
-          log_debug(gc, alloc)("Share allocated %zu words at " PTR_FORMAT " in FWT region %zu"
-                             " [" PTR_FORMAT ", " PTR_FORMAT ")"
-                             " region=[" PTR_FORMAT ", " PTR_FORMAT ") alloc_limit=" PTR_FORMAT,
-                             size, p2i(candidate_start), r->index(), p2i(candidate_start), p2i(candidate_start + size),
-                             p2i(r->bottom()), p2i(r->end()), p2i(alloc_limit));
-          return candidate_start;
-        } // candidate_start is marked
-      } // else (pad != 0) && (pad <= min_fill)
-    } // end of for loop
+  ShenandoahMarkingContext* ctx = _heap->marking_context();
+  assert(r->was_early_recycled_with_fwd_table(), "Precondition");
+  HeapWord* alloc_end = r->alloc_end<true>();
+  if (r->top() + size <= alloc_end) {
+    HeapWord* result = r->top();
+    HeapWord* object_end = result + size;
+    HeapWord* new_top = ctx->get_next_unmarked_addr_ignore_tams(object_end, alloc_end);
+    size_t pad = new_top - object_end;
+    const size_t min_fill_size  = ShenandoahHeap::min_fill_size();
+    if ((pad != 0) && (pad < min_fill_size)) {
+      new_top = ctx->get_next_unmarked_addr_ignore_tams(new_top + min_fill_size, alloc_end);
+    }
+    r->set_top(new_top);
+    should_retire = ((size_t) (alloc_end - new_top) < PLAB::min_size());
+    return result;
+  } else if (r->top() + PLAB::min_size() > alloc_end) {
+    should_retire = true;
     return nullptr;
   } else {
-    // No-table early recycled region goes here
-    const size_t available = prepare_reuse_gap(r, size);
-    if (available >= size) {
-      HeapWord* const gap_start = r->reuse_gap_start();
-      commit_reuse_alloc(r, gap_start, available, size, is_tlab_region);
-      return gap_start;
+    should_retire = false;
+    return nullptr;
+  }
+}
+
+// Returns address of allocated memory and adjusts top() if allocation is successful.
+// Returns nullptr without modifying top() if allocation fails.
+HeapWord* ShenandoahFreeSet::try_allocate_from_no_table_early_recycled(ShenandoahAllocRequest& req) {
+
+  // Allocation strategy:
+  //  * If allocation request <= PLAB::min_size(), allocate from the last active region (the one with smallest gap)
+  //  * Otherwise, if allcation request is lab and req.min_size() <= PLAB::min_size(), allocate from last active region
+  //  * Otherwise, allocate from first acdtive region (the one with the largest gap)
+  //
+  //  * If a LAB allocation fails in its requested size from its targeted allocation region, allocate as large as
+  //    possible within the targeted region. (This makes the most effective use of the available gap sizes)
+  //
+  // Fail fast if the allocation request cannot be satisfied at initially selected region and gap. Do not search for
+  // larger gaps in the current region, and do not search other regions.
+
+  assert(req.affiliation() == ShenandoahAffiliation::YOUNG_GENERATION, "Only allocate young on this path");
+  size_t num_regions = num_no_table_regions();
+  if (num_regions <= 0) {
+    return nullptr;
+  } else {
+    size_t total_regions = total_no_table_regions();
+    size_t retired_regions = num_retired_no_table_regions();
+    size_t size = req.size();
+    size_t region_index =
+      ((size <= PLAB::min_size()) || (req.is_lab_alloc() && req.min_size() <= PLAB::min_size()))? num_regions - 1: 0;
+    ShenandoahHeapRegion* r = get_no_table_region(region_index);
+    uint32_t available = reuse_gap_cached(r, 0);
+    if (available < size) {
+      if (req.is_lab_alloc() && (available >= req.min_size())) {
+        size = available;
+      } else {
+        return nullptr;
+      }
+    }
+    HeapWord* orig_top = r->top();
+    HeapWord* result = r->reuse_gap_start();
+    // Note that we do not advance top() until after we decide to allocate within a gap. All of the memory above top
+    // becomes available as soon as update refs finishes. This behavior preserves more of that memory for traditional uses.
+    commit_reuse_alloc(r, result, available, size);
+    remove_no_table_region(region_index);
+    req.set_actual_size(size);
+    req.set_waste(result - orig_top);
+
+    size_t new_available = prepare_reuse_gap(r, PLAB::min_size());
+    if (new_available >= PLAB::min_size()) {
+      insert_no_table_region(r, new_available);
     } else {
-      return nullptr;
+      if (num_no_table_regions() + retired_regions < total_regions) {
+        // Replace the region that we are about to retire
+        ShenandoahHeapRegion* replace_region = get_no_table_region(num_regions + retired_regions);
+        new_available = prepare_reuse_gap(replace_region, PLAB::min_size());
+        insert_no_table_region(replace_region, new_available);
+      }
+      insert_no_table_retired_region(r);
+    }
+    return result;
+  }
+}
+
+// Precondition: we are doing preprocessing.  The only prepared regions are the ones prepared for the purpose of becoming
+// forward-table carrier regions.  Preprocessing cannot finish until the thread that invokes this function finishes its
+// preprocessing work.
+void ShenandoahFreeSet::publish_carrier_regions(size_t num_carrier_regions, ShenandoahCollectionSet* cset, bool concurrent) {
+  static const CSetState fwt_state =
+    ShenandoahEarlyRecycleInfo<true>::use_compact()? CSetState::REUSABLE_FWDTABLE_COMPACT: CSetState::REUSABLE_FWDTABLE_WIDE;
+
+  size_t actual_carrier_regions = 0;
+  for (size_t i = 0; i < num_carrier_regions; i++) {
+    ShenandoahHeapRegion*r = cset->cset_region(i);
+    ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
+    if (status == ShenandoahEarlyRecycleStatus::Prepared_FWT) {
+      bool success = recycle_during_evacuation<true>(r);
+      if (success) {
+        actual_carrier_regions++;
+        success = r->compare_set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_FWT,
+                                                      ShenandoahEarlyRecycleStatus::Claimed_FWT);
+        assert(success, "Should be no contention during this effort");
+        // The forwarding table is ready. Tell all Mutators to start using it. The purpose of publishing is to assure
+        // that no mutators are still relying on mark-word forwarding for this region.
+        cset->update_map_state(r->index(), fwt_state);
+      } else {
+        // There was not enough available memory within region r to hold even a single min-size PLAB
+        r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+      }
+    } else if (status == ShenandoahEarlyRecycleStatus::Prepared_NO_FWT) {
+      bool success = recycle_during_evacuation<false>(r);
+      if (!success) {
+        // There was not enough available memory within region r to hold even a single min-size PLAB
+        r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+      }
     }
   }
+  // Everything stored above should become visible to other threads after handshake
+  OrderAccess::storeload();
+#ifdef KELVIN_DEBUG
+  log_info(gc)("Moving to rendezvous() with intent to publish %zu bootstrap regions", num_carrier_regions);
+#endif
+  if (concurrent) {
+    // When the control thread invokes publish_prepared_regions(), current thread is not suspendible
+    // and we don't need to leave the Suspendible Set.
+    SuspendibleThreadSetLeaver stsl(Thread::current()->is_suspendible_thread());
+    assert(!SafepointSynchronize::is_at_safepoint(), "Cannot rendezvous if we're at a safepoint");
+    assert(!Thread::current()->is_suspendible_thread(), "must not hold STS join across rendezvous");
+    _heap->rendezvous_threads("Switch to selected forward tables");
+  }
+  // else, no need to rendezvous because we are not running concurrently
+
+  compare_set_first_unpublished_fwt(0, num_carrier_regions);
+  compare_set_upper_bound_on_unpublished_fwt(0, num_carrier_regions);
+
+  // We don't count this memory as published, because we do not intend for this memory to be directly available to
+  // GC workers.
+
+  // For the same reason, we make no endowments to collector or old-collector reserves.
+
+#define DMITRY_TODO
+#ifdef DMITRY_TODO
+  log_info(gc)("DMITRY: These %zu of %zu regions have been prepared to carry forwarding tables for other regions",
+               actual_carrier_regions, num_carrier_regions);
+  for (size_t i = 0; i < num_carrier_regions; i++) {
+    ShenandoahHeapRegion* r = cset->cset_region(i);
+    if (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Claimed_FWT) {
+      log_info(gc)(" Region %zu has available words: %zu", r->index(), r->alloc_end<true>() - r->bottom());
+    } else {
+      log_info(gc)(" Planned carrier region %zu was abandoned.  Should be extremely rare", r->index());
+    }
+  }
+  // Dmitry: note that it is possible in very rare scenario that there is no candidate carrier region. If this happens,
+  // we'll just have to build the first few forwarding tables in region, until we've evacuated at least one region that
+  // can serve as a carrier region for other forewarding tables. We still won't bother to prune, because this should be
+  // so rare that it "is not worth the effort of special case code" (says Kelvin).
+#else
+
+  log_info(gc)("The regions are already CLAIMED for your exclusive use");
+  log_info(gc)("When you are done with each region, you should call:");
+  log_info(gc)("  free_set->gc_worker_unclaim_early_recycle_region(r) if the region still has PLAB:min_size()");
+  log_info(gc)("  free_set->gc_worker_retire_early_recycle_region(r) otherwise");
+  log_info(gc)(" Note: before unclaiming, you should set r->alloc_end to bottom of last carried forward table");
+
+  // Since DMITRY code not yet implemented, unclaim these early recycled regions so they can hold evacuations.
+  for (size_t i = 0; i < num_carrier_regions; i++) {
+    ShenandoahHeapRegion* r = cset->cset_region(i);
+    if (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Claimed_FWT) {
+      gc_worker_unclaim_early_recycle_region(r);
+    }
+  }
+#endif
 }
 
 bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, bool concurrent,
@@ -4630,23 +4691,28 @@ bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, b
           if (status == ShenandoahEarlyRecycleStatus::Prepared_FWT) {
             // The forwarding table is ready. Tell all Mutators to start using it. The purpose of publishing is to assure
             // that no mutators are still relying on mark-word forwarding for this region.
-            cset->update_map_state(r->index(), fwt_state);
-            bool success = r->compare_set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_FWT,
+            bool success = recycle_during_evacuation<true>(r);
+            if (success) {
+              regions_to_publish++;
+              bytes_to_publish += (r->alloc_end<true>() - r->top()) * HeapWordSize;
+              success = r->compare_set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_FWT,
                                                                ShenandoahEarlyRecycleStatus::Publishing_FWT);
-            assert(success, "Lock violation");
-            regions_to_publish++;
-            bytes_to_publish += (r->alloc_end() - r->top()) * HeapWordSize;
+              assert(success, "Lock violation");
+              cset->update_map_state(r->index(), fwt_state);
 #ifdef KELVIN_DEBUG
-            log_info(gc)("worker %u sets region %zu status to Publishing_FWT, bytes_to_publish: %zu",
-                         worker_id, r->index(), (r->alloc_end() - r->top()) * HeapWordSize);
+              log_info(gc)("worker %u sets region %zu status to Publishing_FWT, bytes_to_publish: %zu",
+                           worker_id, r->index(), (r->alloc_end<true>() - r->top()) * HeapWordSize);
 #endif
-          }
+            } else {
+              // There was not enough available memory within region r to hold even a single min-size PLAB
+              r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+            }
 #ifdef KELVIN_DEBUG
-          else {
+          } else {
             log_info(gc)("worker %u skipping over region %zu because status is %s",
                          worker_id, r->index(), ShenandoahEarlyRecycleInfo<true>::status_name(status));
-          }
 #endif
+          }
           index++;
         }
         size_t new_upper_bound_on_unpublished = upper_bound_on_unpublished_fwt();
@@ -4698,6 +4764,8 @@ bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, b
                      worker_id, first_unpublished, upper_bound_on_unpublished);
 #endif
       }
+      size_t first_newly_published = upper_bound_on_unpublished;
+      size_t last_newly_published = 0;
       size_t new_first_unpublished = upper_bound_on_unpublished;
       size_t new_last_unpublished = first_unpublished;
       for (size_t index = first_unpublished; index < upper_bound_on_unpublished; index++) {
@@ -4711,6 +4779,16 @@ bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, b
                        worker_id, success? "succeeded": "failed", r->index(), index);
 #endif
           assert(success, "Lock violation");
+          if (index < first_newly_published) {
+            first_newly_published = index;
+          }
+          if (index > last_newly_published) {
+            last_newly_published = index;
+          }
+          // This would be the time to prune region r, given that its forward table has now been published. We'd rather
+          // not prune, because that extends the efforts spent in publishing, ultimately extending the time of the
+          // evacuation cycle.  Pruning is unnecessary since we are planning to use consolidated forward tables residing
+          // in regions that do not have active mark words.
         } else if ((status == ShenandoahEarlyRecycleStatus::Planned_FWT)
                    || (status == ShenandoahEarlyRecycleStatus::Prepared_FWT)) {
           if (new_first_unpublished == upper_bound_on_unpublished) {
@@ -4777,6 +4855,49 @@ bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, b
 #endif
         }
       }
+
+      size_t first_unclaimed_young_fwt = _first_unclaimed_young_fwt.load_relaxed();
+      size_t upper_bound_on_unclaimed_young_fwt = _upper_bound_on_unclaimed_young_fwt.load_relaxed();
+      size_t first_unclaimed_old_fwt = _first_unclaimed_old_fwt.load_relaxed();
+      size_t upper_bound_on_unclaimed_old_fwt = _upper_bound_on_unclaimed_old_fwt.load_relaxed();
+
+      while (first_newly_published < first_unclaimed_young_fwt) {
+        if (_first_unclaimed_young_fwt.compare_set(first_unclaimed_young_fwt, first_newly_published)) {
+          break;
+        } else {
+          // compare-set failed because somebody unclaimed or claimed since we last queried.
+          first_unclaimed_young_fwt = _first_unclaimed_young_fwt.load_relaxed();
+        }
+      }
+
+      while (first_newly_published < first_unclaimed_old_fwt) {
+        if (_first_unclaimed_old_fwt.compare_set(first_unclaimed_old_fwt, first_newly_published)) {
+          break;
+        } else {
+          // compare-set failed because somebody unclaimed or claimed since we last queried.
+          first_unclaimed_old_fwt = _first_unclaimed_old_fwt.load_relaxed();
+        }
+      }
+
+      size_t new_upper_bound = last_newly_published + 1;
+      while (new_upper_bound > upper_bound_on_unclaimed_young_fwt) {
+        if (_upper_bound_on_unclaimed_young_fwt.compare_set(upper_bound_on_unclaimed_young_fwt, new_upper_bound)) {
+          break;
+        } else {
+          // compare-set failed because somebody unclaimed or claimed since we last queried.
+          upper_bound_on_unclaimed_young_fwt = _upper_bound_on_unclaimed_young_fwt.load_relaxed();
+        }
+      }
+
+      while (new_upper_bound > upper_bound_on_unclaimed_old_fwt) {
+        if (_upper_bound_on_unclaimed_old_fwt.compare_set(upper_bound_on_unclaimed_old_fwt, new_upper_bound)) {
+          break;
+        } else {
+          // compare-set failed because somebody unclaimed or claimed since we last queried.
+          upper_bound_on_unclaimed_old_fwt = _upper_bound_on_unclaimed_old_fwt.load_relaxed();
+        }
+      }
+
       // Release the publication lock
       bool result = fwt_finish_handshake(started+1, finished);
       assert(result, "Nobody else should modify starts and finishes while I hold the lock");
