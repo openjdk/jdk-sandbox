@@ -1438,56 +1438,36 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
                r->index(), next_unmarked - bottom);
   bool first_unmarked_found = false;
 #endif
-  while (pad < region_size_words) {
-#ifdef KELVIN_DEBUG
-    if (!first_unmarked_found && !ctx->is_marked_ignore_tams(bottom + pad)) {
-      assert(bottom + pad == next_unmarked,
-             "get_next_unmarked_addr_ignore_tams() failed me with bottom: " PTR_FORMAT ", pad: %zd, next_unmarked " PTR_FORMAT,
-             p2i(bottom), pad + ctx->show_me_is_marked_ignore_tams(bottom + pad), p2i(next_unmarked));
-      first_unmarked_found = true;
-    }
-#endif
-
-    if (((pad == 0) || (pad >= min_fill)) && !ctx->is_marked_ignore_tams(bottom + pad)) {
-      break;
-    }
-    pad++;
-  }
+  // Do not advance top until we actually allocate from within this region.
 #ifdef KELVIN_DEBUG
   log_info(gc)("finish_no_table_region_evacuation() found initial unmarked at pad %zu", pad);
 #endif
-  if (pad >= region_size_words) {
-    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
-    assert(cset->get_map_state(r->index()) == CSetState::IN_CSET, "Leave cset state alone when we abandon");
-    return false;
-  } else {
-    r->set_no_fwt_mark_words((uint32_t) num_forwardings);
-    bool can_reuse = r->prepare_reuse_no_table();
-    if (can_reuse) {
+  r->set_no_fwt_mark_words((uint32_t) num_forwardings);
+  // Capture top here, before it is overwritten with bottom() inside prepare_reuse_no_table().
+  HeapWord* original_top = r->top();
+  bool can_reuse = r->prepare_reuse_no_table();
+  if (can_reuse) {
 #define KELVIN_BODY
 #ifdef KELVIN_BODY
-      log_info(gc)("finish_no_table_region_evacuation() is calling set_reserved_body_words() on region %zu", r->index());
+    log_info(gc)("finish_no_table_region_evacuation() is calling set_reserved_body_words() on region %zu", r->index());
 #endif
-      r->set_reserved_body_words(num_forwardings);
-      // Publish the reserve before we drop top to bottom so a concurrent allocator can't see a stale zero reserve.
-      OrderAccess::storestore();
+    r->set_reserved_body_words(num_forwardings);
+    // Publish the reserve before we drop top to bottom so a concurrent allocator can't see a stale zero reserve.
+    OrderAccess::storestore();
 
 #ifdef KELVIN_DENSITY
-      log_info(gc)("finish_no_table_evac(region %zu) calculates density: %f from num_forwardings: %zu, region_size_words: %zu",
-                   r->index(), ((float) num_forwardings) / ShenandoahHeapRegion::region_size_words(),
-                   num_forwardings, ShenandoahHeapRegion::region_size_words());
-                 
+    log_info(gc)("finish_no_table_evac(region %zu) calculates density: %f from num_forwardings: %zu, region_size_words: %zu",
+                 r->index(), ((float) num_forwardings) / ShenandoahHeapRegion::region_size_words(),
+                 num_forwardings, ShenandoahHeapRegion::region_size_words());
 #endif
-      r->set_alt_top(r->top());
-      r->set_top(bottom + pad);
-      r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_NO_FWT);
-      cset->update_map_state(r->index(), CSetState::REUSABLE_MARKWORD);
-      OrderAccess::fence();
-      return true;
-    } else {
-      r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
-      return false;
-    }
+    r->set_alt_top(original_top);
+    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_NO_FWT);
+    cset->update_map_state(r->index(), CSetState::REUSABLE_MARKWORD);
+    OrderAccess::fence();
+    return true;
+  } else {
+    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+    return false;
   }
 }
 
