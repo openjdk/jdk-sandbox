@@ -2756,6 +2756,7 @@ void ShenandoahFreeSet::recycle_collection_set() {
 
 template <bool has_fwd_table>
 bool ShenandoahFreeSet::recycle_during_evacuation(ShenandoahHeapRegion *r) {
+  shenandoah_assert_heaplocked();
   if (ShenandoahCSetAllocation) {
     size_t region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
     size_t available = region_size_bytes - byte_size(r->alloc_end<has_fwd_table>(), r->end());
@@ -4553,30 +4554,32 @@ HeapWord* ShenandoahFreeSet::try_allocate_from_no_table_early_recycled(Shenandoa
 void ShenandoahFreeSet::publish_carrier_regions(size_t num_carrier_regions, ShenandoahCollectionSet* cset, bool concurrent) {
   static const CSetState fwt_state =
     ShenandoahEarlyRecycleInfo<true>::use_compact()? CSetState::REUSABLE_FWDTABLE_COMPACT: CSetState::REUSABLE_FWDTABLE_WIDE;
-
   size_t actual_carrier_regions = 0;
-  for (size_t i = 0; i < num_carrier_regions; i++) {
-    ShenandoahHeapRegion*r = cset->cset_region(i);
-    ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
-    if (status == ShenandoahEarlyRecycleStatus::Prepared_FWT) {
-      bool success = recycle_during_evacuation<true>(r);
-      if (success) {
-        actual_carrier_regions++;
-        success = r->compare_set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_FWT,
-                                                      ShenandoahEarlyRecycleStatus::Claimed_FWT);
-        assert(success, "Should be no contention during this effort");
-        // The forwarding table is ready. Tell all Mutators to start using it. The purpose of publishing is to assure
-        // that no mutators are still relying on mark-word forwarding for this region.
-        cset->update_map_state(r->index(), fwt_state);
-      } else {
-        // There was not enough available memory within region r to hold even a single min-size PLAB
-        r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
-      }
-    } else if (status == ShenandoahEarlyRecycleStatus::Prepared_NO_FWT) {
-      bool success = recycle_during_evacuation<false>(r);
-      if (!success) {
-        // There was not enough available memory within region r to hold even a single min-size PLAB
-        r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+  {
+    ShenandoahHeapLocker locker(_heap->lock());
+    for (size_t i = 0; i < num_carrier_regions; i++) {
+      ShenandoahHeapRegion*r = cset->cset_region(i);
+      ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
+      if (status == ShenandoahEarlyRecycleStatus::Prepared_FWT) {
+        bool success = recycle_during_evacuation<true>(r);
+        if (success) {
+          actual_carrier_regions++;
+          success = r->compare_set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_FWT,
+                                                        ShenandoahEarlyRecycleStatus::Claimed_FWT);
+          assert(success, "Should be no contention during this effort");
+          // The forwarding table is ready. Tell all Mutators to start using it. The purpose of publishing is to assure
+          // that no mutators are still relying on mark-word forwarding for this region.
+          cset->update_map_state(r->index(), fwt_state);
+        } else {
+          // There was not enough available memory within region r to hold even a single min-size PLAB
+          r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+        }
+      } else if (status == ShenandoahEarlyRecycleStatus::Prepared_NO_FWT) {
+        bool success = recycle_during_evacuation<false>(r);
+        if (!success) {
+          // There was not enough available memory within region r to hold even a single min-size PLAB
+          r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+        }
       }
     }
   }
@@ -4680,56 +4683,59 @@ bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, b
                    worker_id, first_unpublished, upper_bound_on_unpublished);
 #endif
       size_t index = first_unpublished;
-      while (true) {
-        while (index < upper_bound_on_unpublished) {
-          ShenandoahHeapRegion* r = cset->cset_region(index);
-          ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
+      {
+        ShenandoahHeapLocker locker(_heap->lock());
+        while (true) {
+          while (index < upper_bound_on_unpublished) {
+            ShenandoahHeapRegion* r = cset->cset_region(index);
+            ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
 #ifdef KELVIN_DEBUG
-          log_info(gc)("worker %u fetched @ index %zu, examining region %zu, status is %s", worker_id, index, r->index(),
-                       ShenandoahEarlyRecycleInfo<true>::status_name(status));
+            log_info(gc)("worker %u fetched @ index %zu, examining region %zu, status is %s", worker_id, index, r->index(),
+                         ShenandoahEarlyRecycleInfo<true>::status_name(status));
 #endif
-          if (status == ShenandoahEarlyRecycleStatus::Prepared_FWT) {
-            // The forwarding table is ready. Tell all Mutators to start using it. The purpose of publishing is to assure
-            // that no mutators are still relying on mark-word forwarding for this region.
-            bool success = recycle_during_evacuation<true>(r);
-            if (success) {
-              regions_to_publish++;
-              bytes_to_publish += (r->alloc_end<true>() - r->top()) * HeapWordSize;
-              success = r->compare_set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_FWT,
-                                                               ShenandoahEarlyRecycleStatus::Publishing_FWT);
-              assert(success, "Lock violation");
-              cset->update_map_state(r->index(), fwt_state);
+            if (status == ShenandoahEarlyRecycleStatus::Prepared_FWT) {
+              // The forwarding table is ready. Tell all Mutators to start using it. The purpose of publishing is to assure
+              // that no mutators are still relying on mark-word forwarding for this region.
+              bool success = recycle_during_evacuation<true>(r);
+              if (success) {
+                regions_to_publish++;
+                bytes_to_publish += (r->alloc_end<true>() - r->top()) * HeapWordSize;
+                success = r->compare_set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_FWT,
+                                                              ShenandoahEarlyRecycleStatus::Publishing_FWT);
+                assert(success, "Lock violation");
+                cset->update_map_state(r->index(), fwt_state);
 #ifdef KELVIN_DEBUG
-              log_info(gc)("worker %u sets region %zu status to Publishing_FWT, bytes_to_publish: %zu",
-                           worker_id, r->index(), (r->alloc_end<true>() - r->top()) * HeapWordSize);
+                log_info(gc)("worker %u sets region %zu status to Publishing_FWT, bytes_to_publish: %zu",
+                             worker_id, r->index(), (r->alloc_end<true>() - r->top()) * HeapWordSize);
 #endif
+              } else {
+                // There was not enough available memory within region r to hold even a single min-size PLAB
+                r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+              }
+#ifdef KELVIN_DEBUG
             } else {
-              // There was not enough available memory within region r to hold even a single min-size PLAB
-              r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+              log_info(gc)("worker %u skipping over region %zu because status is %s",
+                           worker_id, r->index(), ShenandoahEarlyRecycleInfo<true>::status_name(status));
+#endif
             }
+            index++;
+          }
+          size_t new_upper_bound_on_unpublished = upper_bound_on_unpublished_fwt();
 #ifdef KELVIN_DEBUG
+          log_info(gc)("worker %u re-queries upper_bound_on_unpublished after examining all previously unpublished: %zu",
+                       worker_id, new_upper_bound_on_unpublished);
+#endif
+          if (new_upper_bound_on_unpublished == upper_bound_on_unpublished) {
+            break;
           } else {
-            log_info(gc)("worker %u skipping over region %zu because status is %s",
-                         worker_id, r->index(), ShenandoahEarlyRecycleInfo<true>::status_name(status));
+            // Otherwise, more regions have been prepared.  Let's try to publish them as well.
+            upper_bound_on_unpublished = new_upper_bound_on_unpublished;
+#ifdef KELVIN_DEBUG
+            log_info(gc)("worker %u extends its search for publishable to %zu", worker_id, upper_bound_on_unpublished);
 #endif
           }
-          index++;
         }
-        size_t new_upper_bound_on_unpublished = upper_bound_on_unpublished_fwt();
-#ifdef KELVIN_DEBUG
-        log_info(gc)("worker %u re-queries upper_bound_on_unpublished after examining all previously unpublished: %zu",
-                     worker_id, new_upper_bound_on_unpublished);
-#endif
-        if (new_upper_bound_on_unpublished == upper_bound_on_unpublished) {
-          break;
-        } else {
-          // Otherwise, more regions have been prepared.  Let's try to publish them as well.
-          upper_bound_on_unpublished = new_upper_bound_on_unpublished;
-#ifdef KELVIN_DEBUG
-          log_info(gc)("worker %u extends its search for publishable to %zu", worker_id, upper_bound_on_unpublished);
-#endif
-        }
-      }
+      }  // release the heap lock here
 
       // Everything stored above should become visible to other threads after handshake
       OrderAccess::storeload();
