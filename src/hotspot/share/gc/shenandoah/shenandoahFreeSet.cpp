@@ -4078,40 +4078,11 @@ size_t ShenandoahFreeSet::scan_reuse_gap(ShenandoahHeapRegion* r, HeapWord* from
     p = r->top();
   }
   size_t largest_gap = 0;
-  while (true) {
-    HeapWord* const end = ctx->get_next_marked_addr_ignore_tams(p, limit);
-    if (end == p) {
-      // Cannot allocate here because p is a marked addr
-      HeapWord* const next_p = ctx->get_next_unmarked_addr_ignore_tams(p, limit);
-      continue;
-    }
-    size_t const gap = align_down(size_t(end - p), (size_t)MinObjAlignment);
-    // There are gap words between current value of p and next marked address.
-    if (gap >= floor) {
-      // Since the gap >= floor, remember where it is in the cache and return the available size.
-      r->set_reuse_gap(p, gap);
-      return gap;
-    }
-    if (gap > largest_gap) {
-      largest_gap = gap;
-    }
-    // This gap was smaller than floor.  Advance p (without limit) in search of a larger gap.
-    p = end;
-  }
-  if (largest_gap < ShenandoahHeap::min_fill_size()) {
-    // We couldn't find memory even for a minimum-sized object.
-    // Park cursor at end of alloctable so we can retire this region without further search efforts.
-    // Leave top undisturbed so we can allocate over this dense space after update refs.
-    r->set_reuse_gap(limit, 0);
-  }
-  return 0;
-
   while (p < limit) {
     HeapWord* const end = ctx->get_next_marked_addr_ignore_tams(p, limit);
     if (end == p) {
-      // We're assuming p is aligned currently and we cannot allocate at p because p holds a mark word.  Increment p
-      // by the mimal amount that allows p to still be aligned.
-      p += MinObjAlignment;
+      // Cannot allocate here because p is a marked addr
+      p = ctx->get_next_unmarked_addr_ignore_tams(p, limit);
       continue;
     }
     size_t const gap = align_down(size_t(end - p), (size_t)MinObjAlignment);
@@ -4127,8 +4098,8 @@ size_t ShenandoahFreeSet::scan_reuse_gap(ShenandoahHeapRegion* r, HeapWord* from
     // This gap was smaller than floor.  Advance p (without limit) in search of a larger gap.
     p = end;
   }
-  if (largest_gap < ShenandoahHeap::min_fill_size()) {
-    // We couldn't find memory even for a minimum-sized object.
+  if (largest_gap < PLAB::min_size()) {
+    // Fail quickly.  This region is not going to be productive for no-table allocations.
     // Park cursor at end of alloctable so we can retire this region without further search efforts.
     // Leave top undisturbed so we can allocate over this dense space after update refs.
     r->set_reuse_gap(limit, 0);
