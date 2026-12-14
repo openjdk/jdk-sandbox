@@ -2675,7 +2675,6 @@ void ShenandoahFreeSet::recycle_collection_set() {
   // from regions with lowest mark-word density. The region with the lowest mark words should be the last region
   // in this array segment. This will be the first no-table region from which we will make allocations.
   sort_early_recycle_no_table_for_update_refs(num_no_fwt_regions);
-
 #define KELVIN_NO_TABLE
 #ifdef KELVIN_NO_TABLE
   log_info(gc)("We have sorted %zu no-table regions by increasing mark words", num_no_fwt_regions);
@@ -2689,14 +2688,10 @@ void ShenandoahFreeSet::recycle_collection_set() {
   size_t num_shared_alloc = 0;
   size_t num_tlab = 0;
   size_t num_fwt_retired = 0;
-#define KELVIN_DIAGNOSE
-#ifdef KELVIN_DIAGNOSE
-  log_info(gc)("Sifting fwd table regions, num_fwt_regions: %zu", num_fwt_regions);
-#endif
   for (size_t i = 0; i + num_fwt_retired + num_shared_alloc < num_fwt_regions; i++) {
     ShenandoahHeapRegion* r = free_set->get_tlab_region(i);
     ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
-    if (status == ShenandoahEarlyRecycleStatus::Retired_FWT) {
+    if ((status == ShenandoahEarlyRecycleStatus::Retired_FWT) || (status == ShenandoahEarlyRecycleStatus::Abandoned)) {
       // We may overwrite the "last" tlab region when we insert r into retired range
       ShenandoahHeapRegion* overwrite_region = get_tlab_region(num_fwt_regions - (num_fwt_retired + num_shared_alloc + 1));
       insert_retired_region(r);
@@ -2723,18 +2718,10 @@ void ShenandoahFreeSet::recycle_collection_set() {
         } else {
           // We may overwrite the "last" tlab region when we insert r into shared-allocation range
           ShenandoahHeapRegion* overwrite_region = get_tlab_region(num_fwt_regions - (num_fwt_retired + num_shared_alloc + 1));
-#ifdef KELVIN_DIAGNOSE
-          log_info(gc)("insert_shared_alloc_region(%zu) at line 2922, overwrite region is %zu from index %zu",
-                       r->index(), overwrite_region->index(), num_fwt_regions - (num_fwt_retired + num_shared_alloc + 1));
-#endif
           insert_shared_alloc_region(r);
           // Decrement i so we can process the overwrite_region on next iteration
           set_tlab_region_slot(i--, overwrite_region);
           num_shared_alloc++;
-#ifdef KELVIN_DIAGNOSE
-          log_info(gc)("After adjustments, num_fwt_regions: %zu, num_fwt_retired: %zu, num_shared_alloc: %zu",
-                       num_fwt_regions, num_fwt_retired, num_shared_alloc);
-#endif
         }
       }
     }
