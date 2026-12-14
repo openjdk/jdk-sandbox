@@ -1429,19 +1429,8 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
 
   ShenandoahMarkingContext* ctx = marking_context();
   HeapWord* bottom = r->bottom();
-  size_t pad = 0;
   size_t min_fill = min_fill_size();
   size_t region_size_words = ShenandoahHeapRegion::region_size_words();
-#ifdef KELVIN_DEBUG
-  HeapWord* next_unmarked = marking_context()->get_next_unmarked_addr_ignore_tams(r->bottom(), r->end());
-  log_info(gc)("finish_no_table_region_evacuation(region %zu), expecting to find unmarked at pad: %zu",
-               r->index(), next_unmarked - bottom);
-  bool first_unmarked_found = false;
-#endif
-  // Do not advance top until we actually allocate from within this region.
-#ifdef KELVIN_DEBUG
-  log_info(gc)("finish_no_table_region_evacuation() found initial unmarked at pad %zu", pad);
-#endif
   r->set_no_fwt_mark_words((uint32_t) num_forwardings);
   // Capture top here, before it is overwritten with bottom() inside prepare_reuse_no_table().
   HeapWord* original_top = r->top();
@@ -1461,6 +1450,8 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
                  num_forwardings, ShenandoahHeapRegion::region_size_words());
 #endif
     r->set_alt_top(original_top);
+    // Do not advance top until we actually allocate from within this region.
+    r->set_top(r->bottom());
     r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_NO_FWT);
     cset->update_map_state(r->index(), CSetState::REUSABLE_MARKWORD);
     OrderAccess::fence();
