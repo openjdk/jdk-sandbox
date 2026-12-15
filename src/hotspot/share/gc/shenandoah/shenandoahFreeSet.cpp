@@ -1953,8 +1953,8 @@ void ShenandoahFreeSet::clear_internal() {
 
 // Returns total allocatable words in Mutator partition
 size_t ShenandoahFreeSet::find_regions_with_alloc_capacity(size_t &young_trashed_regions, size_t &old_trashed_regions,
-                                                         size_t &first_old_region, size_t &last_old_region,
-                                                         size_t &old_region_count) {
+                                                           size_t &first_old_region, size_t &last_old_region,
+                                                           size_t &old_region_count) {
   // This resets all state information, removing all regions from all sets.
   clear_internal();
 
@@ -2019,8 +2019,12 @@ size_t ShenandoahFreeSet::find_regions_with_alloc_capacity(size_t &young_trashed
         // OldCollector regions into high-address memory.  We do not adjust capacities of old and young generations at this
         // time.  At the end of finish_rebuild(), the capacities are adjusted based on the results of reserve_regions().
         old_trashed_regions++;
+      } else if (region->is_young()) {
+        young_trashed_regions++;
       } else {
-        assert(region->is_young(), "Trashed region should be old or young");
+        assert(!region->is_affiliated(), "Not old and not young implies free");
+        // This region was made free by early recycling. We no longer know whether this region originated in young or old.
+        // It doesn't really matter. Count it as young.
         young_trashed_regions++;
       }
     } else if (region->is_old()) {
