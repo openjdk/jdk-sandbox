@@ -2821,14 +2821,17 @@ void ShenandoahFreeSet::finish_recycle_of_one_cset_region(ShenandoahHeapRegion* 
         early_recycled_allocation_regions++;
         bool no_usable_space = (r->free() < PLAB::min_size() * HeapWordSize);
         size_t used_by = no_usable_space ? region_size_bytes : early_recycle_allocated;
-        _partitions.raw_assign_membership(r->index(), ShenandoahFreeSetPartitionId::Mutator);
-        _partitions.increase_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-        _partitions.increase_used(ShenandoahFreeSetPartitionId::Mutator, used_by);
+        if (r->is_young()) {
+          _partitions.raw_assign_membership(r->index(), ShenandoahFreeSetPartitionId::Mutator);
+          _partitions.increase_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
+          _partitions.increase_used(ShenandoahFreeSetPartitionId::Mutator, used_by);
+        } else {
+          _partitions.raw_assign_membership(r->index(), ShenandoahFreeSetPartitionId::OldCollector);
+          _partitions.increase_capacity(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
+          _partitions.increase_used(ShenandoahFreeSetPartitionId::OldCollector, used_by);
+        }
       } else {
-        // KELVIN NOT EXACTLY SURE WHY THIS CODE SEEMS TO BE NECESSARY.  I THINK IT'S BECAUSE WE HAVE MOVED THIS INTO
-        // THE YOUNG PARTITION SO EVEN THOUGH IT IS TRASH, ITS USAGE IS BILLED TO MUTATOR.
-        assert(r->affiliation() == ShenandoahAffiliation::YOUNG_GENERATION,
-               "Region should be affiliated young at start of update refs");
+        assert(r->affiliation() == ShenandoahAffiliation::FREE, "Early recycled region should be FREE at start of update refs");
         assert(r->is_trash(), "Should be made trash before we get here");
         _partitions.raw_assign_membership(r->index(), ShenandoahFreeSetPartitionId::Mutator);
         _partitions.increase_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
@@ -3641,7 +3644,7 @@ void ShenandoahFreeSet::preinitialize_recycled_regions_array(size_t cset_regions
   _early_recycled_no_table_regions_end = &_early_recycled_regions[total_regions - 1];
 }
 
-// This initializes indexes that provide access to this shared array. It does not touch content of array.
+// This initializes indexes that provide access to this shared array. It also activates a small number of no-table regions.
 void ShenandoahFreeSet::initialize_recycled_region_arrays(size_t fwd_table_regions, size_t no_table_regions) {
   size_t total_regions = _heap->num_regions();
 
@@ -3658,7 +3661,8 @@ void ShenandoahFreeSet::initialize_recycled_region_arrays(size_t fwd_table_regio
   _early_recycled_shared_alloc_regions_count = 0;
   _early_recycled_shared_alloc_used = 0;
 
-  // Since all FWT regions are initially stored in the tlab area,/ split the 
+  // Assume "equal" numbers of tlab and shared-allocatable regions.  Put the retired regions exactly in the middle.
+  // Adjust as necessary according to growth of the independent segments.
   size_t fwt_midpoint = fwd_table_regions + (total_regions - no_table_regions + fwd_table_regions) / 2;
   _early_recycled_retired_regions = &_early_recycled_regions[fwt_midpoint];
   _early_recycled_retired_regions_count = 0;
