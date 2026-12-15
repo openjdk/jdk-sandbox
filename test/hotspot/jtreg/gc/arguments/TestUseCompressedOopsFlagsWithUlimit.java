@@ -35,6 +35,7 @@ package gc.arguments;
  * @requires os.family == "linux"
  * @requires vm.gc != "Z"
  * @requires vm.opt.UseCompressedOops == null
+ * @requires (vm.opt.ShenandoahDoubleMap == null | !vm.opt.ShenandoahDoubleMap)
  * @run driver gc.arguments.TestUseCompressedOopsFlagsWithUlimit
  */
 

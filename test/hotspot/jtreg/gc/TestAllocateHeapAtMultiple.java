@@ -28,6 +28,7 @@ package gc;
  * @library /test/lib
  * @modules java.base/jdk.internal.misc
  * @requires vm.bits == "64" & vm.gc != "Z" & os.family != "aix"
+ * @requires (vm.opt.ShenandoahDoubleMap == null | !vm.opt.ShenandoahDoubleMap)
  * @run driver/timeout=360 gc.TestAllocateHeapAtMultiple
  */
 

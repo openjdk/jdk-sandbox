@@ -26,6 +26,7 @@ package gc;
 /* @test TestAllocateHeapAt.java
  * @summary Test to check allocation of Java Heap with AllocateHeapAt option
  * @requires vm.gc != "Z" & os.family != "aix"
+ * @requires (vm.opt.ShenandoahDoubleMap == null | !vm.opt.ShenandoahDoubleMap)
  * @library /test/lib
  * @modules java.base/jdk.internal.misc
  * @run driver gc.TestAllocateHeapAt

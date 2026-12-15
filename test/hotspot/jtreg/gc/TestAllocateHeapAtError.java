@@ -26,6 +26,7 @@ package gc;
 /* @test TestAllocateHeapAtError.java
  * @summary Test to check correct handling of non-existent directory passed to AllocateHeapAt option
  * @requires vm.gc != "Z" & os.family != "aix"
+ * @requires (vm.opt.ShenandoahDoubleMap == null | !vm.opt.ShenandoahDoubleMap)
  * @library /test/lib
  * @modules java.base/jdk.internal.misc
  * @run driver gc.TestAllocateHeapAtError
