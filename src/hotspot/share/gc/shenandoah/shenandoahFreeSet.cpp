@@ -1181,9 +1181,14 @@ void ShenandoahRegionPartitions::assert_bounds() {
           // Note that early recycled regions are in the cset.
           assert(r->is_cset() || (alloc_capacity < PLAB::min_size() * HeapWordSize),
                  "Expect retired remnant size to be smaller than min plab size");
-          if (!allocating_early || !r->was_early_recycled()) {
-            // During evacuation, some early-recycled regions may hold evacuated objects. This does not count as allocating_early.
-
+          if (r->was_early_recycled()) {
+            // For early recycled regions, we tally up the usage separately from the partition totals.
+            early_recycled_tally_capacity += _region_size_bytes;
+            early_recycled_tally_used += _region_size_bytes - alloc_capacity;
+            // Early recycled regions have been removed from the free-set partitions.  They may be FREE, YOUNG, or OLD.
+            // Their memory is accounted only in the early-recycle tallies.
+            break;
+          } else {
             // Since this NotFree region was not early recycled, we count it as legitimately retired. None of its
             // memory can be allocated at this time, so we set alloc_capacity to 0.  (A partially consumed CSET region
             // may not be early recycled if, for example, the forwarding table consumes so much of the region's memory
@@ -1194,39 +1199,19 @@ void ShenandoahRegionPartitions::assert_bounds() {
 #ifdef KELVIN_DEBUG_BOUNDS
             log_info(gc)("NotFree region %zu was not early recycled", r->index());
 #endif
-          } else {
-            // Otherwise, we count used as size of forwarding table plus accumulated allocations.
-            // Note: even before _free_set->allocating_from_early_recycled_regions() is true, we may evacuate into
-            //       an early-recycled_region, in which case (r->top() may be > r->bottom())
-            // assert(_free_set->allocating_from_early_recycled_regions() || (r->top() == r->bottom()),
-            //        "r->was_early_recycled() implies we are allocating from early-recycled regions");
-            // Note that assert_bounds() does not have precise visibility to every evacuation allocation.  A GC
-            // worker thread which has claimed an early-recycled region for the purpose of evacuating into this
-            // region does not update top() after each evacuation.  Rather it updates top() only when it is ready
-            // to unclaim or retire the region.
-            early_recycled_tally_capacity += _region_size_bytes;
-            early_recycled_tally_used += _region_size_bytes - alloc_capacity;
-#ifdef KELVIN_DEBUG_BOUNDS
-            if (r->was_early_recycled_with_fwd_table()) {
-              log_info(gc)("Early recycled region %zu has alloc_capacity: %zu, bottom: " PTR_FORMAT ", top: " PTR_FORMAT
-                           ", alloc_end: " PTR_FORMAT "(allocatable_words %zu)", r->index(), alloc_capacity,
-                           p2i(r->bottom()), p2i(r->top()), p2i(r->alloc_end<true>()), r->alloc_end<true>() - r->top());
-              log_info(gc)(" early_recycled_tally_capacity: %zu", early_recycled_tally_capacity);
-              log_info(gc)(" early_recycled_tally_used: %zu", early_recycled_tally_used);
-            } else {
-              log_info(gc)("Early recycled region %zu has alloc_capacity: %zu, bottom: " PTR_FORMAT ", top: " PTR_FORMAT
-                           ", end: " PTR_FORMAT "(allocatable_words %zu)", r->index(), alloc_capacity,
-                           p2i(r->bottom()), p2i(r->top()), p2i(r->end()), r->end() - r->top());
-              log_info(gc)(" early_recycled_tally_capacity: %zu", early_recycled_tally_capacity);
-              log_info(gc)(" early_recycled_tally_used: %zu", early_recycled_tally_used);
-            }
-#endif
           }
           if (r->is_old()) {
             regions[int(ShenandoahFreeSetPartitionId::OldCollector)]++;
             used[int(ShenandoahFreeSetPartitionId::OldCollector)] += _region_size_bytes - alloc_capacity;
             capacities[int(ShenandoahFreeSetPartitionId::OldCollector)] += _region_size_bytes;
           } else {
+#define KELVIN_DIAGNOSTICS
+#ifdef KELVIN_DIAGNOSTICS
+            assert(r->is_young(),
+                   "Young if not old for region %zu, is_old: %s, is_young: %s, allocating_early: %s, was recycled early: %s",
+                   r->index(), r->is_old()? "yes": "no", r->is_young()? "yes": "no", allocating_early? "yes": "no",
+                   r->was_early_recycled()? "yes": "no");
+#endif
             assert(r->is_young(), "Must be young if not old");
             young_retired_regions++;
             young_retired_used += _region_size_bytes - alloc_capacity;
@@ -1388,21 +1373,14 @@ void ShenandoahRegionPartitions::assert_bounds() {
             "is": "is not")));
 
   // Early recycled regions are seen as retired by the tally performed above. Any used memory contained within these early
-  // recycled regions, including the forwarding tables themselves, must be counted added to the tally of used for Mutator.
-  // At the current time, all early-recycled regions are dedicated to Mutator allocations. At some future time, we
-  // intend to recycle regions during evacuation.  At that time, we'll need to enhance this protocol to account for
-  // some of this used memory as pertaining to the Collector or OldCollector partitions.
+  // recycled regions, including the forwarding tables themselves, must be added to the tally of used for Mutator.
+  // At the current time, all early-recycled regions are dedicated to Mutator allocations.
   assert(young_retired_regions * _region_size_bytes >= early_recycled_tally_capacity,
          "Early recycled region capacity (%zu) should be seen as young retired (regions: %zu, bytes: %zu)",
          early_recycled_tally_capacity, young_retired_regions, young_retired_regions * _region_size_bytes);
   assert(young_retired_used >= early_recycled_tally_used,
          "young_retired_used (%zu) must include early_recycled_tally_used (%zu)",
          young_retired_used, early_recycled_tally_used);
-
-  // Subtract the early-recycled component from young_retired quantities.
-  young_retired_regions -= early_recycled_tally_capacity / _region_size_bytes;
-  young_retired_capacity -= early_recycled_tally_capacity;
-  young_retired_used -= early_recycled_tally_used;
 
   assert(young_retired_regions * _region_size_bytes == young_retired_capacity, "sanity");
   assert(young_retired_capacity == young_retired_used, "All retired regions are fully used");
