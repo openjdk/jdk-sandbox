@@ -1452,6 +1452,10 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
     r->set_alt_top(original_top);
     // Do not advance top until we actually allocate from within this region.
     r->set_top(r->bottom());
+    {
+      ShenandoahHeapLocker locker(lock());
+      free_set()->remove_region_from_freeset_partitions(r);
+    }
     r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_NO_FWT);
     cset->update_map_state(r->index(), CSetState::REUSABLE_MARKWORD);
     OrderAccess::fence();

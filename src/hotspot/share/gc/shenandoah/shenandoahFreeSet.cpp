@@ -2741,6 +2741,23 @@ void ShenandoahFreeSet::recycle_collection_set() {
   }
 }
 
+void ShenandoahFreeSet::remove_region_from_freeset_partitions(ShenandoahHeapRegion* r) {
+  shenandoah_assert_heaplocked();
+  size_t region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
+  if (r->is_old()) {
+    _partitions.decrease_used(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
+    _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
+    // Treat this as FREE until we allocate, at which time it becomes OLD_GENERATION or YOUNG_GENERATION
+  } else {
+    _partitions.decrease_used(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
+    _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
+  }
+  // Treat region as FREE until we allocate, at which it becomes OLD_GENERATION or YOUNG_GENERATION
+  r->set_affiliation(ShenandoahAffiliation::FREE);
+  assert(membership(r->index()) == ShenandoahFreeSetPartitionId::NotFree, "cset regions should be in the NotFree partition");
+}
+
+
 template <bool has_fwd_table>
 bool ShenandoahFreeSet::recycle_during_evacuation(ShenandoahHeapRegion *r) {
   shenandoah_assert_heaplocked();
@@ -2754,25 +2771,7 @@ bool ShenandoahFreeSet::recycle_during_evacuation(ShenandoahHeapRegion *r) {
                    r->is_young()? "young": "old", r->index(), available, r->capacity(), r->reserved_bytes<true>());
       return false;
     }
-    if (r->is_old()) {
-      // Move this region from OldCollector capacity to Mutator capacity.  Even if this region had not been totally consumed,
-      // since the region had been retired, it was treated as entirely used.
-      _partitions.decrease_used(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
-      _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
-      // Treat this as FREE until we allocate, at which time it becomes OLD_GENERATION or YOUNG_GENERATION
-      r->set_affiliation(ShenandoahAffiliation::FREE);
-    } else {
-      // Even if this region had not been totally consumed, since the region had been retired, it was treated as entirely used.
-      // We know this region was originally in Mutator partition since it is not old, and since it was retired.
-      _partitions.decrease_used(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-      // We do not count early-recycled regions as part of partition accounting
-      _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-      // Treat this as FREE until we allocate, at which time it becomes OLD_GENERATION or YOUNG_GENERATION
-      r->set_affiliation(ShenandoahAffiliation::FREE);
-    }
-    ShenandoahFreeSetPartitionId orig_partition = membership(r->index());
-    assert(orig_partition == ShenandoahFreeSetPartitionId::NotFree, "cset regions should be in the NotFree partition");
-    // Since orig_partition is NotFree, we don't have to adjust capacity, available, and used for orig_partition
+    remove_region_from_freeset_partitions(r);
     return true;
   } else {
     return false;

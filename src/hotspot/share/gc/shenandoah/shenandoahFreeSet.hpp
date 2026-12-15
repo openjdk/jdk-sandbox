@@ -901,6 +901,10 @@ public:
     return _fwt_bytes_retired.compare_set(original, modified);
   }
 
+  // Remove region r from its current partition (either Mutator or OldCollector), adjusting used and capacity.
+  // Set affiliation to FREE. This region is early-recycled from the collection set.
+  void remove_region_from_freeset_partitions(ShenandoahHeapRegion* r);
+
   // Publish the bootstrap carrier regions during preprocessing for evacuation.
   void publish_carrier_regions(size_t num_carrier_regions, ShenandoahCollectionSet* cset, bool concurrent);
 
