@@ -3160,6 +3160,32 @@ ShenandoahConcurrentEvacuateRegionObjectClosure::ShenandoahConcurrentEvacuateReg
 }
 
 ShenandoahConcurrentEvacuateRegionObjectClosure::~ShenandoahConcurrentEvacuateRegionObjectClosure() {
+  ShenandoahFreeSet* free_set = _heap->free_set();
+  if (_claimed_for_survivors != nullptr) {
+    _claimed_for_survivors->set_top(_survivor_top);
+    _claimed_for_survivors->set_next_conflict<true>(_survivor_next_conflict);
+    if (_survivor_top > _claimed_for_survivors->bottom()) {
+      _claimed_for_survivors->set_affiliation(YOUNG_GENERATION);
+    }
+#undef KELVIN_CLAIM
+#ifdef KELVIN_CLAIM
+    log_info(gc)("~ShenConcEvacRegionObjectClosure() is unclaiming survivor region %zu", _claimed_for_survivors->index());
+#endif
+    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
+    _claimed_for_survivors = nullptr;
+  }
+  if (_mode_is_generational && (_claimed_for_old != nullptr)) {
+    _claimed_for_old->set_top(_old_top);
+    _claimed_for_old->set_next_conflict<true>(_old_next_conflict);
+    if (_old_top > _claimed_for_old->bottom()) {
+      _claimed_for_old->set_affiliation(OLD_GENERATION);
+    }
+#ifdef KELVIN_CLAIM
+    log_info(gc)("~ShenConcEvacRegionObjectClosure() is unclaiming ols region %zu", _claimed_for_old->index());
+#endif
+    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_old);
+    _claimed_for_old = nullptr;
+  }
 }
 
 void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapRegion* region) {
@@ -3171,18 +3197,27 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
       _all_evac_to_old = true;
       if (_claimed_for_survivors != nullptr) {
         _claimed_for_survivors->set_top(_survivor_top);
+        _claimed_for_survivors->set_next_conflict<true>(_survivor_next_conflict);
         if (_survivor_top > _claimed_for_survivors->bottom()) {
           _claimed_for_survivors->set_affiliation(YOUNG_GENERATION);
         }
+#ifdef KELVIN_CLAIM
+        log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) is unclaiming survivor region %zu because all_evac is true",
+                     region->index(), _claimed_for_survivors->index());
+#endif
         free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
         _claimed_for_survivors = nullptr;
       }
       if (_claimed_for_old == nullptr) {
         _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
         if (_claimed_for_old != nullptr) {
+#ifdef KELVIN_CLAIM
+          log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) claims old region %zu",
+                       region->index(), _claimed_for_old->index());
+#endif
           _old_top = _claimed_for_old->top();
           _old_alloc_end = _claimed_for_old->alloc_end<true>();
-          _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+          _old_next_conflict = _claimed_for_old->get_next_conflict<true>();
         }
       }
     } else {
@@ -3191,17 +3226,25 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
       if (_claimed_for_survivors == nullptr) {
         _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
         if (_claimed_for_survivors != nullptr) {
+#ifdef KELVIN_CLAIM
+          log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) claims survivor region %zu",
+                       region->index(), _claimed_for_survivors->index());
+#endif
           _survivor_top = _claimed_for_survivors->top();
           _survivor_alloc_end = _claimed_for_survivors->alloc_end<true>();
-          _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+          _survivor_next_conflict = _claimed_for_survivors->get_next_conflict<true>();
         }
       }
       if (_claimed_for_old == nullptr) {
         _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
         if (_claimed_for_old != nullptr) {
+#ifdef KELVIN_CLAIM
+          log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) claims old region %zu",
+                       region->index(), _claimed_for_old->index());
+#endif
           _old_top = _claimed_for_old->top();
           _old_alloc_end = _claimed_for_old->alloc_end<true>();
-          _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+          _old_next_conflict = _claimed_for_old->get_next_conflict<true>();
         }
       }
     }
@@ -3210,9 +3253,13 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
     if (_claimed_for_survivors == nullptr) {
       _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
       if (_claimed_for_survivors != nullptr) {
+#ifdef KELVIN_CLAIM
+        log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) claims survivor region %zu",
+                     region->index(), _claimed_for_survivors->index());
+#endif
         _survivor_top = _claimed_for_survivors->top();
         _survivor_alloc_end = _claimed_for_survivors->alloc_end<true>();
-        _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+        _survivor_next_conflict = _claimed_for_survivors->get_next_conflict<true>();
       }
     }
   }
@@ -3220,23 +3267,6 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
 }
 
 void ShenandoahConcurrentEvacuateRegionObjectClosure::cancel_evacuations() {
-  ShenandoahFreeSet* free_set = _heap->free_set();
-  if (_claimed_for_survivors != nullptr) {
-    _claimed_for_survivors->set_top(_survivor_top);
-    if (_survivor_top > _claimed_for_survivors->bottom()) {
-      _claimed_for_survivors->set_affiliation(YOUNG_GENERATION);
-    }
-    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
-    _claimed_for_survivors = nullptr;
-  }
-  if (_mode_is_generational && (_claimed_for_old != nullptr)) {
-    _claimed_for_old->set_top(_old_top);
-    if (_old_top > _claimed_for_old->bottom()) {
-      _claimed_for_old->set_affiliation(OLD_GENERATION);
-    }
-    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_old);
-    _claimed_for_old = nullptr;
-  }
 }
 
 void ShenandoahConcurrentEvacuateRegionObjectClosure::finish_region(ShenandoahHeapRegion* region) {
@@ -3659,7 +3689,7 @@ void ShenandoahEvacuationTask::evacuate_regions(uint worker_id) {
     } else {
       r = _cset->cset_region(cset_index);
 #ifdef KELVIN_DEBUG
-      log_info(gc)("ShenGenEvacTask::evac_and_promote_regions(%u) claimed next region: %zu", worker_id, r->index());
+      log_info(gc)("ShenGenEvacTask::evacuate_regions(%u) claimed next region: %zu", worker_id, r->index());
 #endif
       if (lt.is_enabled()) {
         LogStream ls(lt);

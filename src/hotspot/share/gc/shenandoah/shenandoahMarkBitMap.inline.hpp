@@ -158,7 +158,7 @@ inline ShenandoahMarkBitMap::idx_t ShenandoahMarkBitMap::get_next_pair_of_zeros_
   // aligned_right is still helpful when the caller doesn't have a
   // range check because features of the calling algorithm guarantee
   // an interesting bit will be present.
-#define KELVIN_TRACE
+#undef KELVIN_TRACE
 #ifdef KELVIN_TRACE
   static size_t invoke_no = 0;
   size_t epoch = invoke_no++;

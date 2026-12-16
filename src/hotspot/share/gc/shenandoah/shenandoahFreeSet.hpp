@@ -1157,6 +1157,7 @@ public:
     // The worker had a claim on this region, but no longer needs it, and it has at least PLAB::min_size() allocatable memory
     assert(r->top() + PLAB::min_size() <= r->alloc_end<true>(), "Precondition");
     assert(r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Claimed_FWT, "Precondition");
+    // Since this thread has claim on the region, only this thread can change its status.
     r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Published_FWT);
     // Find the index of this region.
     size_t index = find_index_of_tlab_region(r);
@@ -1197,6 +1198,7 @@ public:
 
   // A GC worker may retire a region because the region is fully expended (available is less than PLAB::min_size()).
   void gc_worker_retire_early_recycle_region(ShenandoahHeapRegion* r) {
+    assert(r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Claimed_FWT, "Precondition");
     r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Retired_FWT);
     // We leave the region in place with retired status. At end of evacuation, this will be moved to the retired partition.
   }

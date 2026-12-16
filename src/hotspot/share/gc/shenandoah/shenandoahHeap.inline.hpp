@@ -686,12 +686,21 @@ inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_all
           // Retire this region
           _claimed_for_old->set_top(_old_top);
           ShenandoahFreeSet* free_set = _heap->free_set();
+#undef KELVIN_CLAIM
+#ifdef KELVIN_CLAIM
+          log_info(gc)("~ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_old() is retiring old region %zu",
+                       _claimed_for_survivors->index());
+#endif
           free_set->gc_worker_retire_early_recycle_region(_claimed_for_old);
           _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
+#ifdef KELVIN_CLAIM
+          log_info(gc)("~ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_old() is claiming old region %zu",
+                       _claimed_for_old->index());
+#endif
           if (_claimed_for_old != nullptr) {
             _old_top = _claimed_for_old->top();
             _old_alloc_end = _claimed_for_old->alloc_end<true>();
-            _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+            _old_next_conflict = _claimed_for_old->get_next_conflict<true>();
           } else {
             _abandon_old_early_recycle_evacs = true;
             return nullptr;
@@ -703,6 +712,10 @@ inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_all
         }
       }
     } else {
+      // KELVIN TODO: I think this code is not reached.  Maybe replace with assert(false)).
+      // commit_allocate() is supposed to advance top to an unmarked word.
+
+      // old_top = _old_next_conflict
       const size_t min_fill  = ShenandoahHeap::min_fill_size();
       // Leave sufficient fill-space following the previously allocated object.
       _old_top += min_fill;
@@ -722,6 +735,12 @@ inline void ShenandoahConcurrentEvacuateRegionObjectClosure::commit_allocate_in_
     _old_top += size;
     if (_old_top > _old_next_conflict) {
       _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+      if (_old_next_conflict == _old_top) {
+        const size_t min_fill  = ShenandoahHeap::min_fill_size();
+        _old_top += min_fill;
+        _old_top = _context->get_next_unmarked_addr_ignore_tams(_old_top, _old_alloc_end);
+        _old_next_conflict = _context->get_next_marked_addr_ignore_tams(_old_top, _old_alloc_end);
+      }
     }
   }
   // Else, the object was not allocated in early-recycled memory so no commit necessary.
@@ -737,12 +756,23 @@ HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_i
           // Retire this region
           _claimed_for_survivors->set_top(_survivor_top);
           ShenandoahFreeSet* free_set = _heap->free_set();
+#undef KELVIN_CLAIM
+#ifdef KELVIN_CLAIM
+          log_info(gc)("~ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_survivor() is retiring survivor region %zu",
+                       _claimed_for_survivors->index());
+#endif
+          _claimed_for_survivors->set_top(_survivor_top);
+          _claimed_for_survivors->set_next_conflict<true>(_survivor_next_conflict);
           free_set->gc_worker_retire_early_recycle_region(_claimed_for_survivors);
           _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
           if (_claimed_for_survivors != nullptr) {
+#ifdef KELVIN_CLAIM
+            log_info(gc)("~ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_survivor() claims survivor region %zu",
+                         _claimed_for_survivors->index());
+#endif
             _survivor_top = _claimed_for_survivors->top();
             _survivor_alloc_end = _claimed_for_survivors->alloc_end<true>();
-            _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+            _survivor_next_conflict = _claimed_for_survivors->get_next_conflict<true>();
           } else {
             _abandon_survivor_early_recycle_evacs = true;
             return nullptr;
@@ -754,6 +784,8 @@ HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_i
         }
       }
     } else {
+      // KELVIN TODO: code should not be reached.  Advance top/next_conflict in commit_allocate_in_survivor()
+
       const size_t min_fill  = ShenandoahHeap::min_fill_size();
       // Leave sufficient fill-space following the previously allocated object.
       _survivor_top += min_fill;
@@ -763,7 +795,7 @@ HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_i
         // We've already reserved sufficient fill space.  No need for additional padding here.
         _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
       }
-      // _survivor_alloc_end is not changed.  Retry the allocation with updated _survivor_next_conflit.
+      // _survivor_alloc_end is not changed.  Retry the allocation with updated _survivor_next_conflict.
     }
   }
 }
@@ -773,6 +805,14 @@ inline void ShenandoahConcurrentEvacuateRegionObjectClosure::commit_allocate_in_
     _survivor_top += size;
     if (_survivor_top > _survivor_next_conflict) {
       _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+      if (_survivor_next_conflict == _survivor_top) {
+        const size_t min_fill  = ShenandoahHeap::min_fill_size();
+        // Leave sufficient fill-space following the previously allocated object.
+        _survivor_top += min_fill;
+        _survivor_top = _context->get_next_unmarked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+        // We've already reserved sufficient fill space.  No need for additional padding here.
+        _survivor_next_conflict = _context->get_next_marked_addr_ignore_tams(_survivor_top, _survivor_alloc_end);
+      }
     }
   }
   // Else, the object was not allocated in early-recycled memory so no commit necessary.

@@ -2630,7 +2630,8 @@ void ShenandoahFreeSet::recycle_collection_set() {
       case ShenandoahEarlyRecycleStatus::Publishing_FWT:
       case ShenandoahEarlyRecycleStatus::Claimed_FWT:
       default:
-        assert(false, "Should not see state %d at start of update refs",  (int) r->get_early_recycle_status());
+        assert(false, "Should not see state %s for region %zu at start of update refs",
+               ShenandoahEarlyRecycleInfo<true>::status_name(r->get_early_recycle_status()), r->index());
         break;
             
       case ShenandoahEarlyRecycleStatus::Prepared_NO_FWT:
@@ -4147,7 +4148,7 @@ size_t ShenandoahFreeSet::fwt_tlab_available_size(ShenandoahHeapRegion* r) {
     HeapWord* candidate_start = next_candidate_start;
     HeapWord* end_of_allocatable = ctx->get_next_marked_addr_ignore_tams(candidate_start, alloc_limit);
     if (pad == 0) {
-      r->set_next_conflict(end_of_allocatable);
+      r->set_next_conflict<true>(end_of_allocatable);
     }
     size_t candidate_tlab_size = end_of_allocatable - candidate_start;
     // Mirror the carve's rounding.
@@ -4507,6 +4508,10 @@ void ShenandoahFreeSet::publish_carrier_regions(size_t num_carrier_regions, Shen
         bool success = recycle_during_evacuation<true>(r);
         if (success) {
           actual_carrier_regions++;
+#undef KELVIN_CLAIM
+#ifdef KELVIN_CLAIM
+          log_info(gc)("publish_carrier_regions() is claiming carrier region %zu", r->index());
+#endif
           success = r->compare_set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_FWT,
                                                         ShenandoahEarlyRecycleStatus::Claimed_FWT);
           assert(success, "Should be no contention during this effort");
@@ -4565,7 +4570,6 @@ void ShenandoahFreeSet::publish_carrier_regions(size_t num_carrier_regions, Shen
   // we'll just have to build the first few forwarding tables in region, until we've evacuated at least one region that
   // can serve as a carrier region for other forewarding tables. We still won't bother to prune, because this should be
   // so rare that it "is not worth the effort of special case code" (says Kelvin).
-#else
 
   log_info(gc)("The regions are already CLAIMED for your exclusive use");
   log_info(gc)("When you are done with each region, you should call:");
@@ -4577,6 +4581,10 @@ void ShenandoahFreeSet::publish_carrier_regions(size_t num_carrier_regions, Shen
   for (size_t i = 0; i < num_carrier_regions; i++) {
     ShenandoahHeapRegion* r = cset->cset_region(i);
     if (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Claimed_FWT) {
+#undef KELVIN_CLAIM
+#ifdef KELVIN_CLAIM
+      log_info(gc)("publish_carrier_regions() is unclaiming region %zu", r->index());
+#endif
       gc_worker_unclaim_early_recycle_region(r);
     }
   }
@@ -4705,7 +4713,7 @@ bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, b
                      worker_id, first_unpublished, upper_bound_on_unpublished);
 #endif
 #ifdef KELVIN_SUSPENDIBLE
-        log_info(gc)("worker %u reattaches Suspendible after rendezvoud", worker_id);
+        log_info(gc)("worker %u reattaches Suspendible after rendezvous", worker_id);
 #endif
       } else {
 #ifdef KELVIN_DEBUG
