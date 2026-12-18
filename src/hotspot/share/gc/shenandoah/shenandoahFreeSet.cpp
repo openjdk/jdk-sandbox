@@ -3683,6 +3683,7 @@ void ShenandoahFreeSet::sort_early_recycle_for_evac(size_t cset_region_count) {
 void ShenandoahFreeSet::preinitialize_recycled_regions_array(size_t cset_regions) {
   size_t total_regions = _heap->num_regions();
   _early_recycled_tlab_regions = _early_recycled_regions;
+  _early_recycled_tlab_regions_data = _early_recycled_regions_data;
 #define KELVIN_DEBUG_NO_TABLE
 #ifdef KELVIN_DEBUG_NO_TABLE
   log_info(gc)("preinitialize_recycled_regions_array(cset_regions: %zu, total_regions: %zu)",
