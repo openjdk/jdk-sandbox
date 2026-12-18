@@ -194,9 +194,14 @@ void ShenandoahFullGC::do_it(GCCause::Cause gc_cause) {
     // a2. Cancel update-refs, if in progress
     if (heap->is_update_refs_in_progress()) {
       heap->set_update_refs_in_progress(false);
-      heap->free_set()->stop_allocating_from_early_recycled_regions();
     }
     assert(!heap->is_update_refs_in_progress(), "sanity");
+
+    // a3. Stop allocating from early-recycled regions, if in progress
+    if (heap->free_set()->allocating_from_early_recycled_regions()) {
+      heap->free_set()->stop_allocating_from_early_recycled_regions();
+    }
+    assert(!heap->free_set()->allocating_from_early_recycled_regions(), "sanity");
 
     // b. Cancel all concurrent marks, if in progress
     if (heap->is_concurrent_mark_in_progress()) {
