@@ -2565,7 +2565,6 @@ void ShenandoahFreeSet::recycle_collection_set() {
   shenandoah_assert_heaplocked();
   size_t recycled_regions = 0;
   size_t recycled_bytes = 0;
-  size_t young_recycled_regions = 0;
   // Individual early-recycled regions must be forwarded before init-update-refs handhshake begins.  This code is invoked
   // following completion of init-update-refs handshake.  Here, we turn on allocations from early-recycled regions.
 
@@ -2689,6 +2688,7 @@ void ShenandoahFreeSet::recycle_collection_set() {
     if (size >= PLAB::min_size()) {
       insert_no_table_region(r, size);
       num_active_no_table_regions++;
+      recycled_regions++;
     } else {
       r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Retired_NO_FWT);
       insert_no_table_retired_region(r);
@@ -2725,6 +2725,7 @@ void ShenandoahFreeSet::recycle_collection_set() {
         set_tlab_region_slot(i--, overwrite_region);
         num_fwt_retired++;
       } else {
+        recycled_regions++;
         // Decide whether this is TLAB or shared alloecatable?
         size_t potential_tlab_size = fwt_tlab_available_size(r);
         if (potential_tlab_size >= PLAB::min_size()) {
