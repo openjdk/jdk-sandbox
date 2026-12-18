@@ -2608,8 +2608,8 @@ void ShenandoahFreeSet::recycle_collection_set() {
   // In first pass, move all Retiree_FWT and Abandoned and Prepared_NO_FWT to the no_table_region_slots.
 
 
-  // In this loop, we:
-  // 1. Abandoned and Retired regions are treated as FWT regions, destined for early retirement.
+  // In this loop, we do the following
+  // 1. Treat Abandoned and Retired regions as FWT regions, destined for early retirement, moving to front of queue.
   // 2. Move all fwt regions to the front of queue
   // 3. Move all no-table regions to the end of the early_recycled_regions array
   size_t cset_region_slots_to_examine = cset_region_count;
@@ -2652,7 +2652,7 @@ void ShenandoahFreeSet::recycle_collection_set() {
 
   initialize_recycled_region_arrays(num_fwt_regions, num_no_fwt_regions);
 
-  // Properly insert the no-table regions into no-table set
+  // Properly insert the no-table regions into no-table set, retiring any that have insufficient allocation gaps.
   size_t num_no_table_retired = 0;
   // Initially sort the no-table array according to mark-word conflicts so that we can prioritize no-table allocations
   // from regions with lowest mark-word density. The region with the lowest mark words should be the last region
@@ -2666,6 +2666,38 @@ void ShenandoahFreeSet::recycle_collection_set() {
     log_info(gc)("No-Table Region %zu has %u mark words", r->index(), r->get_mark_words<false>());
   }
 #endif
+
+  assert(num_no_fwt_regions == total_no_table_regions(), "sanity");
+  size_t initial_active_no_table_regions =
+    (num_no_fwt_regions >= TargetNumActiveNoTableRegions)? TargetNumActiveNoTableRegions: num_no_fwt_regions;
+
+#ifdef KELVIN_DEBUG_NO_TABLE
+  log_info(gc)("initialize_recycled_regions_array() makes active %zu no-table regions", initial_active_no_table_regions);
+#endif
+
+  size_t num_active_no_table_regions = 0;
+  size_t num_retired_no_table_regions = 0;
+  size_t i = 0;
+  while ((num_active_no_table_regions < initial_active_no_table_regions) && (i < num_no_fwt_regions)) {
+    // Reaches beyond the active regions
+    ShenandoahHeapRegion* r = get_no_table_region(i);
+    assert(r->was_early_recycled_without_fwd_table(), "Precondition");
+    assert(r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Prepared_NO_FWT,
+           "No no-table retirement or allocations during evacuation");
+    assert(r->top() == r->bottom(), "Expecting virgin no-table region here");
+    size_t size = scan_reuse_gap(r, r->top(), PLAB::min_size());
+    if (size >= PLAB::min_size()) {
+      insert_no_table_region(r, size);
+      num_active_no_table_regions++;
+    } else {
+      r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Retired_NO_FWT);
+      insert_no_table_retired_region(r);
+      num_retired_no_table_regions++;
+    }
+    i++;
+  }
+  assert(num_no_table_regions() <= initial_active_no_table_regions, "Sanity");
+  assert((num_no_table_regions() == initial_active_no_table_regions) || (num_retired_no_table_regions > 0), "Consistency");
 
   // Now, sift fwt tables into TLAB-allocatable, shared-allocatable, and retired.
   size_t num_shared_alloc = 0;
@@ -3622,7 +3654,11 @@ static int compare_by_increasing_mark_words(ShenandoahHeapRegion* a, ShenandoahH
 }
 
 void ShenandoahFreeSet::sort_early_recycle_no_table_for_update_refs(size_t num_no_fwt_regions) {
-  QuickSort::sort<ShenandoahHeapRegion*>(_early_recycled_no_table_retired_regions,
+#ifdef KELVIN_NO_TABLE
+  log_info(gc)("sort_early_recycle_no_table_for_update_refs(num_no_fwt_regions: %zu) starting at effective offset %zu",
+               num_no_fwt_regions, (size_t) (_early_recycled_no_table_regions - _early_recycled_regions));
+#endif
+  QuickSort::sort<ShenandoahHeapRegion*>(_early_recycled_no_table_regions,
                                          num_no_fwt_regions, compare_by_increasing_mark_words);
 }
 
@@ -3646,10 +3682,15 @@ void ShenandoahFreeSet::sort_early_recycle_for_evac(size_t cset_region_count) {
 void ShenandoahFreeSet::preinitialize_recycled_regions_array(size_t cset_regions) {
   size_t total_regions = _heap->num_regions();
   _early_recycled_tlab_regions = _early_recycled_regions;
+#define KELVIN_DEBUG_NO_TABLE
+#ifdef KELVIN_DEBUG_NO_TABLE
+  log_info(gc)("preinitialize_recycled_regions_array(cset_regions: %zu, total_regions: %zu)",
+               cset_regions, total_regions);
+#endif
   _early_recycled_no_table_regions_end = &_early_recycled_regions[total_regions - 1];
 }
 
-// This initializes indexes that provide access to this shared array. It also activates a small number of no-table regions.
+// This initializes indexes that provide access to this shared array.
 void ShenandoahFreeSet::initialize_recycled_region_arrays(size_t fwd_table_regions, size_t no_table_regions) {
   size_t total_regions = _heap->num_regions();
 
@@ -3673,6 +3714,11 @@ void ShenandoahFreeSet::initialize_recycled_region_arrays(size_t fwd_table_regio
   _early_recycled_retired_regions_count = 0;
   _early_recycled_retired_used = 0;
 
+#ifdef KELVIN_DEBUG_NO_TABLE
+  log_info(gc)("initialize_recycled_regions_array(fwd_regions: %zu, no_table_regions: %zu) sets no_table_regions to offset: %zu",
+               fwd_table_regions, no_table_regions, total_regions - no_table_regions);
+#endif
+
   _early_recycled_no_table_regions = &_early_recycled_regions[total_regions - no_table_regions];
   _early_recycled_no_table_regions_data = &_early_recycled_regions_data[total_regions - no_table_regions];
   _early_recycled_no_table_regions_count = 0;
@@ -3682,17 +3728,10 @@ void ShenandoahFreeSet::initialize_recycled_region_arrays(size_t fwd_table_regio
   size_t initial_active_no_table_regions =
     (no_table_regions >= TargetNumActiveNoTableRegions)? TargetNumActiveNoTableRegions: no_table_regions;
 
-  for (size_t i = 0; i < initial_active_no_table_regions; i++) {
-    // Reaches beyond the active regions
-    ShenandoahHeapRegion* r = get_no_table_region(i);
-    assert(r->was_early_recycled_without_fwd_table(), "Precondition");
-    assert(r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Prepared_NO_FWT,
-           "No no-table retirement or allocations during evacuation");
-    assert(r->top() == r->bottom(), "Expecting virgin no-table region here");
-    size_t size = scan_reuse_gap(r, r->top(), PLAB::min_size());
-    insert_no_table_region(r, size);
-  }
-  assert(num_no_table_regions() == initial_active_no_table_regions, "Sanity");
+#ifdef KELVIN_DEBUG_NO_TABLE
+  log_info(gc)("initialize_recycled_regions_array() sets _early_recycled_no_table_retired_regions to effective offset %zu",
+               (_early_recycled_no_table_regions + initial_active_no_table_regions) - _early_recycled_regions);
+#endif
 
   _early_recycled_no_table_retired_regions = &_early_recycled_no_table_regions[initial_active_no_table_regions];
   _early_recycled_no_table_retired_regions_count = 0;
@@ -3796,9 +3835,8 @@ void ShenandoahFreeSet::remove_tlab_region(size_t index) {
 }
 
 void ShenandoahFreeSet::insert_no_table_region(ShenandoahHeapRegion* r, size_t available_in_gap) {
-  size_t shared_allocatable_words = (r->end() - r->top()) - r->reserved_bytes<false>() / HeapWordSize;
-#define KELVIN_DEBUG_USED
-#ifdef KELVIN_DEBUG_USED
+#undef KELVIN_DEBUG_NO_TABLE
+#ifdef KELVIN_DEBUG_NO_TABLE
   log_info(gc)("insert_no_table_region(%zu, available: %zu) used_with_reserve: %zu, yielding _early_recycled_to_table_used: %zu",
                r->index(), available_in_gap, r->used_with_reserve<false>(),
                _early_recycled_no_table_used + r->used_with_reserve<false>());
@@ -3808,11 +3846,18 @@ void ShenandoahFreeSet::insert_no_table_region(ShenandoahHeapRegion* r, size_t a
   _early_recycled_no_table_regions_data[_early_recycled_no_table_regions_count++] = available_in_gap;
   heapify_upward<true, false>(_early_recycled_no_table_regions, _early_recycled_no_table_regions_data,
                               _early_recycled_no_table_regions_count - 1, _early_recycled_no_table_regions_count);
+#ifdef KELVIN_DEBUG_NO_TABLE
+  log_info(gc)("After insert_no_table_region(), heap has");
+  for (size_t i = 0; i < _early_recycled_no_table_regions_count; i++) {
+    log_info(gc)(" region[%zu] has index: %zu, available_gap: %zu", i, _early_recycled_no_table_regions[i]->index(),
+                 _early_recycled_no_table_regions_data[i]);
+  }
+#endif
 }
 
 void ShenandoahFreeSet::remove_no_table_region(size_t index) {
   ShenandoahHeapRegion* r = get_no_table_region(index);
-#define KELVIN_DEBUG_USED
+#undef KELVIN_DEBUG_USED
 #ifdef KELVIN_DEBUG_USED
   log_info(gc)("remove_no_table_region(%zu) used_with_reserve: %zu, yielding _early_recycled_to_table_used: %zu",
                r->index(), r->used_with_reserve<false>(), _early_recycled_no_table_used - r->used_with_reserve<false>());
@@ -3831,15 +3876,24 @@ void ShenandoahFreeSet::remove_no_table_region(size_t index) {
     heapify_upward<true, false>(_early_recycled_no_table_regions, _early_recycled_no_table_regions_data,
                                 index, _early_recycled_no_table_regions_count);
   }
+#ifdef KELVIN_DEBUG_NO_TABLE
+  log_info(gc)("After remove_no_table_region(), heap has");
+  for (size_t i = 0; i < _early_recycled_no_table_regions_count; i++) {
+    log_info(gc)(" region[%zu] has index: %zu, available_gap: %zu", i, _early_recycled_no_table_regions[i]->index(),
+                 _early_recycled_no_table_regions_data[i]);
+  }
+#endif
 }
 
 // If parity is true, we prioritize for larger values near top of heap.  Else, we prioritize for smaller values near top of heap.
 template <bool parity, bool is_backward>
 void ShenandoahFreeSet::heapify_upward(ShenandoahHeapRegion** base_region, size_t* base_data, size_t index, size_t count) {
   const idx_t idx_factor = is_backward? -1: 1;
+#undef KELVIN_DEBUG_HEAPIFY
 #ifdef KELVIN_DEBUG_HEAPIFY
   log_info(gc)("heapify_upward(base: " PTR_FORMAT ", parity: %s, is_backward: %s, index: %zu, count: %zu",
                p2i(base_region), parity? "true": "false", is_backward? "true": "false", index, count);
+  log_info(gc)("  <== kelvin suspects parity is not properly enforced ==>");
 #endif
   while (true) {
     if (index == 0) {
@@ -3882,6 +3936,7 @@ void ShenandoahFreeSet::heapify_upward(ShenandoahHeapRegion** base_region, size_
                    idx_factor * parent_index, base_data[idx_factor * parent_index]);
 #endif
       assert(index == right_index, "Sanity");
+      assert(right_index < count, "Sanity");
       if (parity) {
         if ((right_index < count) && (base_data[idx_factor * right_index] > base_data[idx_factor * prioritized_index])) {
           prioritized_index = right_index;
@@ -3895,14 +3950,18 @@ void ShenandoahFreeSet::heapify_upward(ShenandoahHeapRegion** base_region, size_
 
     // If the prioritized index is not the root, swap. Then upward_heapify the parent by iterating.
     if (prioritized_index != parent_index) {
-      // Since prioritized_index != index, we know that prioritized_index value is at least as large as its sibling's value.
+#ifdef KELVIN_DEBUG_HEAPIFY
+      log_info(gc)("heapify_upward() prioritized_index: %zu != parent_index %zu, swapping", prioritized_index, parent_index);
+#endif
+
+      // Since prioritized_index != parent_index, we know that prioritized_index value is at least as large as its sibling's value.
       size_t t = base_data[idx_factor * prioritized_index];
-      base_data[idx_factor * prioritized_index] = base_data[idx_factor * index];
-      base_data[idx_factor * index] = t;
+      base_data[idx_factor * prioritized_index] = base_data[idx_factor * parent_index];
+      base_data[idx_factor * parent_index] = t;
 
       ShenandoahHeapRegion* r = base_region[idx_factor * prioritized_index];
-      base_region[idx_factor * prioritized_index] = base_region[idx_factor * index];
-      base_region[idx_factor * index] = r;
+      base_region[idx_factor * prioritized_index] = base_region[idx_factor * parent_index];
+      base_region[idx_factor * parent_index] = r;
 
       // Iterate, with new value of index
       index = parent_index;
@@ -3912,6 +3971,9 @@ void ShenandoahFreeSet::heapify_upward(ShenandoahHeapRegion** base_region, size_
       break;
     }
   }
+#ifdef ASSERT
+  verify_heap<parity, is_backward>(base_region, base_data, count);
+#endif
 }
 
 // If parity is true, we prioritize for larger values near top of heap.  Else, we prioritize for smaller values near top of heap.
@@ -3958,12 +4020,12 @@ void ShenandoahFreeSet::heapify_downward(ShenandoahHeapRegion** base_region, siz
 
       // Since prioritized_index != index, we know that prioritized_index value is at least as large as its sibling's value.
       size_t t = base_data[idx_factor * prioritized_index];
-      base_data[idx_factor * prioritized_index] = base_data[idx_factor * index];
-      base_data[idx_factor * index] = t;
+      base_data[idx_factor * prioritized_index] = base_data[idx_factor * parent_index];
+      base_data[idx_factor * parent_index] = t;
 
       ShenandoahHeapRegion* r = base_region[idx_factor * prioritized_index];
-      base_region[idx_factor * prioritized_index] = base_region[idx_factor * index];
-      base_region[idx_factor * index] = r;
+      base_region[idx_factor * prioritized_index] = base_region[idx_factor * parent_index];
+      base_region[idx_factor * parent_index] = r;
 
       // Iterate, with swapped child as the new parent
       index = prioritized_index;
@@ -3971,6 +4033,28 @@ void ShenandoahFreeSet::heapify_downward(ShenandoahHeapRegion** base_region, siz
       // Since prioritized_index == index, we know its value is at least as large as each of its children's values.  We're done.
       // If this node has no children, its value will be the prioritized and we'll terminate here.
       break;
+    }
+  }
+#ifdef ASSERT
+  verify_heap<parity, is_backward>(base_region, base_data, count);
+#endif
+}
+
+template <bool parity, bool is_backward>
+void ShenandoahFreeSet::verify_heap(ShenandoahHeapRegion** base_region, size_t* base_data, size_t count) {
+  const idx_t idx_factor = is_backward? -1: 1;
+  for (size_t index = 0; index < count; index++) {
+    if (index > 0) {
+      size_t parent_index = (index - 1) / 2;
+      size_t parent_data = base_data[idx_factor * parent_index];
+      size_t index_data = base_data[idx_factor * index];
+      if (parity) {
+        assert(parent_data >= index_data, "Heap invariant: parent_data: %zu @ %zu should be >= index_data: %zu @ %zu",
+               parent_data, parent_index, index_data, index);
+      } else {
+        assert(parent_data <= index_data, "Heap invariant: parent_data: %zu @ %zu should be <= index_data: %zu @ %zu",
+               parent_data, parent_index, index_data, index);
+      }
     }
   }
 }
@@ -3981,7 +4065,7 @@ void ShenandoahFreeSet::insert_shared_alloc_region(ShenandoahHeapRegion* r) {
       _early_recycled_retired_regions + _early_recycled_retired_regions_count) {
     shift_retired_regions_to_lower_address();
   }
-#define KELVIN_DEBUG_EARLY_USED
+#undef KELVIN_DEBUG_EARLY_USED
 #ifdef KELVIN_DEBUG_EARLY_USED
   log_info(gc)("insert_shared_alloc_region(%zu), region has used_with_reserve: %zu, accumulating to _early_recycled_shared_alloc_used: %zu",
                r->index(), r->used_with_reserve<true>(), _early_recycled_shared_alloc_used + r->used_with_reserve<true>());
@@ -4027,12 +4111,24 @@ void ShenandoahFreeSet::insert_retired_region(ShenandoahHeapRegion* r) {
 }
 
 void ShenandoahFreeSet::insert_no_table_retired_region(ShenandoahHeapRegion* r) {
+  assert(r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Retired_NO_FWT, "Precondition");
   size_t index = _early_recycled_no_table_retired_regions_count++;
   // If the retired segment is full, grow the retired segment at its front.
   if (_early_recycled_no_table_retired_regions + index >= _early_recycled_no_table_regions_end) {
     _early_recycled_no_table_retired_regions--;
+    assert(_early_recycled_no_table_regions + _early_recycled_no_table_regions_count <= _early_recycled_no_table_retired_regions,
+           "Collision detected");
     _early_recycled_no_table_retired_regions[0] = r;
+#undef KELVIN_DEBUG_NO_TABLE
+#ifdef KELVIN_DEBUG_NO_TABLE
+    log_info(gc)("insert_no_table_retired_region(%zu), growing at front, retired start at offset %zu",
+                 r->index(), (size_t)(_early_recycled_no_table_retired_regions - _early_recycled_regions));
+#endif
   } else {
+#ifdef KELVIN_DEBUG_NO_TABLE
+    log_info(gc)("insert_no_table_retired_region(%zu) at end, effective offset %zu",
+                 r->index(), (size_t)(_early_recycled_no_table_retired_regions - _early_recycled_regions) + index);
+#endif
     _early_recycled_no_table_retired_regions[index] = r;
   }
   _early_recycled_no_table_retired_used += r->used_with_reserve<false>();
@@ -4046,6 +4142,11 @@ size_t ShenandoahFreeSet::scan_reuse_gap(ShenandoahHeapRegion* r, HeapWord* from
   assert(r->was_early_recycled_without_fwd_table(), "Reuse gaps are for no-table recycling only");
   ShenandoahMarkingContext* ctx = _heap->marking_context();
   HeapWord* const limit = r->alloc_end<false>();
+#undef KELVIN_DEBUG_SCAN_REUSE
+#ifdef KELVIN_DEBUG_SCAN_REUSE
+  log_info(gc)("scan_reuse_gap(rBTE (%zu, " PTR_FORMAT ", " PTR_FORMAT ", " PTR_FORMAT ") from: " PTR_FORMAT ", min_size: %zu",
+               r->index(), p2i(r->bottom()), p2i(r->top()), p2i(r->end()), p2i(from), floor);
+#endif
   HeapWord* p = from;
   if (p < r->top()) {
     p = r->top();
@@ -4055,16 +4156,25 @@ size_t ShenandoahFreeSet::scan_reuse_gap(ShenandoahHeapRegion* r, HeapWord* from
     HeapWord* const end = ctx->get_next_marked_addr_ignore_tams(p, limit);
     if (end == p) {
       // Cannot allocate here because p is a marked addr
+#ifdef KELVIN_DEBUG_SCAN_REUSE
+      log_info(gc)(" cannot allocate at " PTR_FORMAT " because is marked (shouldn't happen on iteration)", p2i(p));
+#endif
       p = ctx->get_next_unmarked_addr_ignore_tams(p, limit);
       continue;
     }
-    size_t const gap = align_down(size_t(end - p), (size_t)MinObjAlignment);
+    size_t const gap = align_down(size_t(end - p), (size_t) MinObjAlignment);
     // There are gap words between current value of p and next marked address.
     if (gap >= floor) {
       // Since the gap >= floor, remember where it is in the cache and return the available size.
       r->set_reuse_gap(p, gap);
+#ifdef KELVIN_DEBUG_SCAN_REUSE
+      log_info(gc)(" found sufficient gap at " PTR_FORMAT " of size %zu", p2i(p), gap);
+#endif
       return gap;
     }
+#ifdef KELVIN_DEBUG_SCAN_REUSE
+    log_info(gc)(" gap at " PTR_FORMAT " of size %zu is too small", p2i(p), gap);
+#endif
     if (gap > largest_gap) {
       largest_gap = gap;
     }
@@ -4486,6 +4596,7 @@ HeapWord* ShenandoahFreeSet::try_allocate_from_no_table_early_recycled(Shenandoa
         new_available = prepare_reuse_gap(replace_region, PLAB::min_size());
         insert_no_table_region(replace_region, new_available);
       }
+      r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Retired_NO_FWT);
       insert_no_table_retired_region(r);
     }
     return result;
@@ -4605,7 +4716,7 @@ bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, b
   //   ((there are no more regions to prepare (aka cset_is_finished)) or
   //    (original_published - consumed_regions < workers)))
   // unless we decide otherwise below
-#define KELVIN_DEBUG
+#undef KELVIN_DEBUG
 #ifdef KELVIN_DEBUG
   bool failed_lock = false;
   bool lost_race = false;
@@ -4695,7 +4806,7 @@ bool ShenandoahFreeSet::publish_prepared_regions(uint worker_id, uint workers, b
         log_info(gc)("Worker %u moving to rendezvous() with intent to publish %zu regions, %zu bytes",
                      worker_id, regions_to_publish, bytes_to_publish);
 #endif
-#define KELVIN_SUSPENDIBLE
+#undef KELVIN_SUSPENDIBLE
 #ifdef KELVIN_SUSPENDIBLE
         log_info(gc)("worker %u leaves Suspendible to rendezvous", worker_id);
 #endif

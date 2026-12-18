@@ -587,6 +587,7 @@ public:
     return _early_recycled_retired_regions_count;
   }
 
+  // Returns the number of active no-table regions.
   size_t num_no_table_regions() {
     return _early_recycled_no_table_regions_count;
   }
@@ -600,14 +601,29 @@ public:
   }
 
   ShenandoahHeapRegion* get_no_table_region(size_t index) {
+#define KELVIN_DEBUG_NO_TABLE
+#ifdef KELVIN_DEBUG_NO_TABLE
+    log_info(gc)("get_no_table_region(%zu) at effective offset %zu returns region %zu",
+                 index, (_early_recycled_no_table_regions - _early_recycled_regions) + index,
+                 _early_recycled_no_table_regions[index]->index());
+#endif
     return _early_recycled_no_table_regions[index];
   }
 
   inline void set_no_table_region_slot(size_t slot_index, ShenandoahHeapRegion* r) {
+#ifdef KELVIN_DEBUG_NO_TABLE
+    log_info(gc)("set_no_table_region(%zu, region: %zu) at effective offset %zu",
+                 slot_index, r->index(), (_early_recycled_no_table_regions - _early_recycled_regions) + slot_index);
+#endif
     _early_recycled_no_table_regions[slot_index] = r;
   }
 
   ShenandoahHeapRegion* get_no_table_retired_region(size_t index) {
+#ifdef KELVIN_DEBUG_NO_TABLE
+    log_info(gc)("get_no_table_retired_region(%zu) at effective offset %zu returns region %zu",
+                 index, (_early_recycled_no_table_retired_regions - _early_recycled_regions) + index,
+                 _early_recycled_no_table_retired_regions[index]->index());
+#endif
     return _early_recycled_no_table_retired_regions[index];
   }
 
@@ -637,6 +653,11 @@ public:
   }
 
   inline void save_no_table_region(size_t index_from_end, ShenandoahHeapRegion* r) {
+#define KELVIN_DEBUG_NO_TABLE
+#ifdef KELVIN_DEBUG_NO_TABLE
+    log_info(gc)("save_no_table_region(index_from_end: %zu, region: %zu)", index_from_end, r->index());
+    log_info(gc)("  effective offset: %zu", (_early_recycled_no_table_regions_end - _early_recycled_regions) - index_from_end);
+#endif
     _early_recycled_no_table_regions_end[-index_from_end] = r;
   }
 
@@ -1245,15 +1266,6 @@ public:
 
 private:
 
-#ifdef KELVIN_DEPRECATE
-  // Prepare the _early_recycled_regions array to hold up to max_no_table_regions.
-  void preinitialize_no_table_regions(size_t max_no_table_regions);
-
-  // This is addressed by updated mplementation of
-  // initialize_recycled_region_arrays(num_fwt_regions, num_no_table_regions)
-
-#endif
-
   // All collection-set regions that are not early-recycled-with-fwt are eligible for early recycling without fwt.
   void initialize_recycled_region_arrays(size_t collection_set_regions, size_t early_recycled_fwt_regions);
 
@@ -1316,6 +1328,9 @@ private:
   //       shared-alloc regions prioritize for largest available memory
   template <bool parity, bool is_backward>
   void heapify_downward(ShenandoahHeapRegion** base_region, size_t* base_data, size_t index, size_t count);
+
+  template <bool parity, bool is_backward>
+  void verify_heap(ShenandoahHeapRegion** base_region, size_t* base_data, size_t count);
 
   // Overwrite tlab region data in preparation for heapify_upward or downward or for removeal from tlab regions.
   // Return the original value of this region data.
