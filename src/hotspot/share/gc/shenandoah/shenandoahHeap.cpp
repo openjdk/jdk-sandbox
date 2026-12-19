@@ -3406,7 +3406,7 @@ void ShenandoahEvacuationTask::do_preprocessing(uint worker_id, size_t cset_regi
   size_t num_bootstrap_carrier_regions = 0;
 
   if (total_shortfall > 0) {
-    // Let's reserve _num_workers / 8 bootstrap regions to carry the forewarding tables for other regions.
+    // Reserve _num_workers / 8 bootstrap regions to carry the forwarding tables for other regions.
     num_bootstrap_carrier_regions = _num_workers / 8;
     if (num_bootstrap_carrier_regions == 0) {
       num_bootstrap_carrier_regions = 1;
@@ -3439,7 +3439,7 @@ void ShenandoahEvacuationTask::do_preprocessing(uint worker_id, size_t cset_regi
       if (cset_index + 1 == num_bootstrap_carrier_regions) {
         // I just evacuated the last of bootstrap carrier regions
         uint32_t yields = 0;
-        // Iterate through all but the last carrier region.  We knkow the last carrier region is prepared because we did it.
+        // Iterate through all but the last carrier region.  We know the last carrier region is prepared because we did it.
         for (size_t i = 0; i < num_bootstrap_carrier_regions - 1; i++) {
           ShenandoahHeapRegion* r = _cset->cset_region(i);
           ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
@@ -3450,13 +3450,20 @@ void ShenandoahEvacuationTask::do_preprocessing(uint worker_id, size_t cset_regi
         }
         // All of the candidate carrier regions have been prepared (evacuated). We may end up with fewer than this number
         // of carrier regions if there are any difficulities encountered during finishing (e.g. overflow of the constructed
-        // foreward tables).
+        // forward tables).
         _heap->free_set()->publish_carrier_regions(num_bootstrap_carrier_regions, _cset, _concurrent);
-      }
-      if (ShenandoahPruneFWTCollisionChains) {
-        // These bootstrap carrier regions should be the only regions that require pruning.  Pruning can happen before
-        // or after the region's forwarding table is published.
-        r->forwarding_table().prune_collision_chains();
+        // Do not prune collision chains until after a region has been published. The worker that publishes all carrier
+        // regions is the same one that does the pruning.
+        if (ShenandoahPruneFWTCollisionChains) {
+          // These bootstrap carrier regions should be the only regions that require pruning.
+          for (size_t i = 0; i < num_bootstrap_carrier_regions; i++) {
+            ShenandoahHeapRegion* r = _cset->cset_region(i);
+            ShenandoahEarlyRecycleStatus status = r->get_early_recycle_status();
+            if (status == ShenandoahEarlyRecycleStatus::Published_FWT) {
+              r->forwarding_table().prune_collision_chains();
+            }
+          }
+        }
       }
     }
   }
