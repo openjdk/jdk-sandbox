@@ -1512,8 +1512,11 @@ ShenandoahFreeSet::ShenandoahFreeSet(ShenandoahHeap* heap, size_t max_regions) :
   _alloc_bias_weight(0),
   _early_recycled_regions(NEW_C_HEAP_ARRAY(ShenandoahHeapRegion*, max_regions, mtGC)),
   _early_recycled_regions_data(NEW_C_HEAP_ARRAY(size_t, max_regions, mtGC)),
+  _early_recycled_tlab_regions_count(0),
   _early_recycled_tlab_used(0),
+  _early_recycled_shared_alloc_regions_count(0),
   _early_recycled_shared_alloc_used(0),
+  _early_recycled_retired_regions_count(0),
   _early_recycled_retired_used(0),
   _early_recycled_no_table_regions_count(0),
   _early_recycled_no_table_retired_regions_count(0),
@@ -1531,12 +1534,6 @@ ShenandoahFreeSet::ShenandoahFreeSet(ShenandoahHeap* heap, size_t max_regions) :
   _total_young_regions(0),
   _total_global_regions(0),
   _allocating_from_early_recycled_regions(false)
-#ifdef DMITRY_BUILD
-  _early_recycled_tlab_regions(NEW_C_HEAP_ARRAY(ShenandoahHeapRegion*, max_regions, mtGC)),
-  _early_recycled_tlab_regions_data(NEW_C_HEAP_ARRAY(size_t, max_regions, mtGC)),
-  _early_recycled_shared_alloc_regions(NEW_C_HEAP_ARRAY(ShenandoahHeapRegion*, max_regions, mtGC)),
-  _early_recycled_shared_alloc_regions_data(NEW_C_HEAP_ARRAY(size_t, max_regions, mtGC))
-#endif
 {
   clear_internal();
   preinitialize_recycled_regions_array(0);
@@ -3628,11 +3625,16 @@ void ShenandoahFreeSet::shift_retired_regions_to_lower_address() {
   _early_recycled_retired_regions[0] = _early_recycled_retired_regions[retired_regions];
 }
 
+inline uint32_t ShenandoahFreeSet::live_words_in_gc_worker_candidate_region(ShenandoahHeapRegion* r,
+                                                                            ShenandoahMarkingContext* ctx) {
+  return r->get_live_data_words() + (r->top() - ctx->top_at_mark_start(r));
+}
+
 ShenandoahMarkingContext* __my_private_ctx;
 
 static int compare_by_increasing_live(ShenandoahHeapRegion* a, ShenandoahHeapRegion* b) {
-  uint32_t a_live = a->get_live_data_words() + (a->top() - __my_private_ctx->top_at_mark_start(a));
-  uint32_t b_live = b->get_live_data_words() + (b->top() - __my_private_ctx->top_at_mark_start(b));
+  uint32_t a_live = ShenandoahFreeSet::live_words_in_gc_worker_candidate_region(a, __my_private_ctx);
+  uint32_t b_live = ShenandoahFreeSet::live_words_in_gc_worker_candidate_region(b, __my_private_ctx);
   if (a_live > b_live) {
     return 11;
   } else if (a_live < b_live) {
@@ -4602,6 +4604,55 @@ HeapWord* ShenandoahFreeSet::try_allocate_from_no_table_early_recycled(Shenandoa
       insert_no_table_retired_region(r);
     }
     return result;
+  }
+}
+
+size_t ShenandoahFreeSet::find_index_of_gc_worker_candidate_region(ShenandoahHeapRegion* r) {
+  // Regions are sorted within the _early_recycle_regions array according to increasing live data words. Multiple regions may
+  // have equal live data words.
+  size_t high_bound = _heap->collection_set()->count();  // exclusive
+  size_t low_bound = 0;                                  // inclusive
+  ShenandoahMarkingContext* ctx = _heap->marking_context();
+  uint32_t searched_live_words = live_words_in_gc_worker_candidate_region(r, ctx);
+  while (true) {
+    // Notes: if high_bound - low_bound == 1, midpoint is low_bound, and this matches (because high_bound is exclusive)
+    //        if high_bound - low_bound >= 2, midpoint > low_bound and midpoint < high_bound.  Progress is guaranteed.
+    size_t midpoint = low_bound + (high_bound - low_bound) / 2;
+    ShenandoahHeapRegion* candidate = get_tlab_region(midpoint);
+    if (candidate == r) {
+      return midpoint;
+    }
+    assert(high_bound - low_bound > 1, "Searched region was not found!");
+    uint32_t candidate_live_words = live_words_in_gc_worker_candidate_region(candidate, ctx);
+    if (candidate_live_words == searched_live_words) {
+      // There are multiple regions that match searched_live_words.  Do a sequential search backward.
+      for (size_t search_index = midpoint - 1; search_index >= low_bound; search_index--) {
+        candidate = get_tlab_region(search_index);
+        if (candidate == r) {
+          return search_index;
+        }
+        candidate_live_words = live_words_in_gc_worker_candidate_region(candidate, ctx);
+        if (candidate_live_words != searched_live_words) {
+          break;
+        }
+      }
+      // We didn't find the match backward.  Do a sequential search forward.
+      for (size_t search_index = midpoint + 1; search_index < high_bound; search_index++) {
+        candidate = get_tlab_region(search_index);
+        if (candidate == r) {
+          return search_index;
+        }
+        candidate_live_words = live_words_in_gc_worker_candidate_region(candidate, ctx);
+        if (candidate_live_words != searched_live_words) {
+          break;
+        }
+      }
+      fatal("Could not find index of candidate GC worker region");
+    } else if (candidate_live_words < searched_live_words) {
+      low_bound = midpoint;
+    } else {
+      high_bound = midpoint;
+    }
   }
 }
 

@@ -1153,26 +1153,10 @@ public:
     return nullptr;
   }
 
-  // Use binary search with _early_recycle_regions to find index of this region.
-  size_t find_index_of_tlab_region(ShenandoahHeapRegion* r) {
-    size_t high_bound = num_tlab_regions();    // exclusive
-    size_t low_bound = 0;                      // inclusive
-    while (true) {
-      // Notes: if high_bound - low_bound == 1, midpoint is low_bound, and this matches (because high_bound is exclusive)
-      //        if high_bound - low_bound >= 2, midpoint > low_bound and midpoint < high_bound.  Progress is guaranteed.
-      size_t midpoint = low_bound + (high_bound - low_bound) / 2;
-      ShenandoahHeapRegion* candidate = get_tlab_region(midpoint);
-      if (candidate == r) {
-        return midpoint;
-      }
-      assert(high_bound - low_bound > 1, "Searched region was not found!");
-      if (candidate->get_live_data_words() < r->get_live_data_words()) {
-        low_bound = midpoint;
-      } else {
-        high_bound = midpoint;
-      }
-    }
-  }
+  inline static uint32_t live_words_in_gc_worker_candidate_region(ShenandoahHeapRegion* r, ShenandoahMarkingContext* ctx);
+
+  // Find the index of region r within the GC worker evacuation candidates.
+  size_t find_index_of_gc_worker_candidate_region(ShenandoahHeapRegion* r);
 
   void gc_worker_unclaim_early_recycle_region(ShenandoahHeapRegion* r) {
     // The worker had a claim on this region, but no longer needs it, and it has at least PLAB::min_size() allocatable memory
@@ -1181,7 +1165,7 @@ public:
     // Since this thread has claim on the region, only this thread can change its status.
     r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Published_FWT);
     // Find the index of this region.
-    size_t index = find_index_of_tlab_region(r);
+    size_t index = find_index_of_gc_worker_candidate_region(r);
     if (r->is_old()) {
       size_t first_index, upper_bound;
       do {
