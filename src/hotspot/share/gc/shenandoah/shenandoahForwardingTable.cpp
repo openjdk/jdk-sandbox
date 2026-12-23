@@ -158,10 +158,10 @@ static uint32_t next_prime(uint32_t n, uint32_t limit) {
        *     11        767            907           18%
        *     12        831            977           18%
        *     13        895           1021           14%
-       *     14        959           1049            9%
-       *     15       1023           1069            4%
+       *     14        959           1031            7%
+       *     15       1023           1031            1%
        */
-      static uint32_t medium_primes[] = { 401, 479, 557, 631, 701, 761, 829, 907, 977, 1021, 1049, 1069 };
+      static uint32_t medium_primes[] = { 401, 479, 557, 631, 701, 761, 829, 907, 977, 1021, 1031, 1031 };
       assert(selector < 16, "sanity");
       assert(selector >= 4, "sanity");
       return medium_primes[selector - 4];
