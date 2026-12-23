@@ -539,8 +539,15 @@ void ShenandoahEarlyRecycleInfo<use_forward_table>::verify_forwardings() {
 
   // Every used slot is either a preserved mark word or a real entry with marked original.
   Entry* table = reinterpret_cast<Entry*>(_u._fwt._table);
+  Entry* headers = table;
+  if (ShenandoahDoubleMap && !ShenandoahConsolidatedForwardingTables) {
+    // The in-region table is kept in the region's original view.
+    size_t const table_offset = _region->backing_offset() ^ ShenandoahMapper::shadow_offset();
+    headers = reinterpret_cast<Entry*>(
+        ShenandoahMapper::flip(reinterpret_cast<HeapWord*>(table), table_offset));
+  }
   for (size_t i = 0; i < _u._fwt._num_entries; i++) {
-    if (!table[i].is_used() || table[i].is_marked(ctx)) {
+    if (!table[i].is_used() || headers[i].is_marked(ctx)) {
       continue;
     }
     HeapWord* orig = table[i].original(region_base);
