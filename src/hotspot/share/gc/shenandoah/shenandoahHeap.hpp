@@ -954,6 +954,10 @@ private:
   // claimed_for_old receives evacuations to old
   ShenandoahHeapRegion* _claimed_for_old;
 
+  // The indices within the _early_recycled_regions array at which claimed regions reside.
+  size_t _claimed_for_survivors_index;
+  size_t _claimed_for_old_index;
+
   // What is next allocatable memory in each of claimed early-recycle regions?
   HeapWord* _survivor_top;
   HeapWord* _old_top;

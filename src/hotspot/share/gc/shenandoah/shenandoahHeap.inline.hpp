@@ -688,13 +688,17 @@ inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_all
           ShenandoahFreeSet* free_set = _heap->free_set();
 #undef KELVIN_CLAIM
 #ifdef KELVIN_CLAIM
-          log_info(gc)("~ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_old() is retiring old region %zu",
+          log_info(gc)("ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_old() is retiring old region %zu",
                        _claimed_for_survivors->index());
 #endif
+          {
+            ShenandoahHeapLocker locker(_heap->lock());
+            _claimed_for_old->set_affiliation(OLD_GENERATION);
+          }          
           free_set->gc_worker_retire_early_recycle_region(_claimed_for_old);
-          _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
+          _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region(_claimed_for_old_index);
 #ifdef KELVIN_CLAIM
-          log_info(gc)("~ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_old() is claiming old region %zu",
+          log_info(gc)("ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_old() is claiming old region %zu",
                        _claimed_for_old->index());
 #endif
           if (_claimed_for_old != nullptr) {
@@ -763,8 +767,12 @@ HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_allocate_i
 #endif
           _claimed_for_survivors->set_top(_survivor_top);
           _claimed_for_survivors->set_next_conflict<true>(_survivor_next_conflict);
+          {
+            ShenandoahHeapLocker locker(_heap->lock());
+            _claimed_for_survivors->set_affiliation(YOUNG_GENERATION);
+          }
           free_set->gc_worker_retire_early_recycle_region(_claimed_for_survivors);
-          _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
+          _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region(_claimed_for_survivors_index);
           if (_claimed_for_survivors != nullptr) {
 #ifdef KELVIN_CLAIM
             log_info(gc)("~ShenConcEvacRegionObjectClosure::prepare_to_alloc_in_survivor() claims survivor region %zu",

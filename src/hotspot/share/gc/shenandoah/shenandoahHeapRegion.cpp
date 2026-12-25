@@ -317,6 +317,15 @@ void ShenandoahHeapRegion::recycle_early(bool reuse_body) {
   }
 }
 
+// Called when a collection set region is made available for evacuation or mutator allocations.
+template <bool has_fwd_table>
+void ShenandoahHeapRegion::abandon_early_recycle() {
+  // This region is in the cset and evacuation is over. There's no need for a heap lock.
+  assert(state() == _cset, "Precondition");
+  set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+  // Abandoned regions are not early recycled.  They are never removed from free-set partitions.
+}
+
 void ShenandoahHeapRegion::finish_recycle_early() {
   shenandoah_assert_heaplocked();
   assert(top() == bottom(), "Only for early-recycled regions with no allocations");
@@ -1006,3 +1015,6 @@ void ShenandoahHeapRegion::decrement_humongous_waste() {
 
 template void ShenandoahHeapRegion::recycle_early<false>(bool);
 template void ShenandoahHeapRegion::recycle_early<true>(bool);
+template void ShenandoahHeapRegion::abandon_early_recycle<false>();
+template void ShenandoahHeapRegion::abandon_early_recycle<true>();
+

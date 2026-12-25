@@ -192,6 +192,8 @@ public:
   void make_cset();
   template <bool has_fwd_table>
   void recycle_early(bool reuse_body);
+  template <bool has_fwd_table>
+  void abandon_early_recycle();
   void finish_recycle_early();
   void make_regular_from_cset();
   void make_trash();
@@ -577,6 +579,15 @@ public:
       return _u._fwd_table.get_mark_words();
     } else {
       return _u._notbl_info.get_mark_words();
+    }
+  }
+
+  void make_young_on_first_early_recycle_alloc() {
+    shenandoah_assert_heaplocked();
+    if (is_affiliated()) {
+      assert(is_young(), "Mutator allocations into early-recycled regions are young");
+    } else {
+      set_affiliation(ShenandoahAffiliation::YOUNG_GENERATION);
     }
   }
 

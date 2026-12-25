@@ -635,6 +635,8 @@ bool ShenandoahEarlyRecycleInfo<use_forward_table>::fill_forwardings(BitMap& use
 #ifdef KELVIN_DEBUG
           log_info(gc)("fill_forwardings() crapped out in enter_forwarding(), num_actual: %u", _num_actual);
 #endif
+          ShenandoahHeapRegion* r = ShenandoahHeap::heap()->heap_region_containing(_region_base);
+          r->abandon_early_recycle<true>();
           _abandoned = true;
         } else {
           assert(_num_actual <= _fwt._u._fwt._num_expected_forwardings,
@@ -652,6 +654,8 @@ bool ShenandoahEarlyRecycleInfo<use_forward_table>::fill_forwardings(BitMap& use
 #ifdef KELVIN_DEBUG
               log_info(gc)("fill_forwardings craps out in reenter_forwarding(), num_actual: %u", _num_actual);
 #endif
+              ShenandoahHeapRegion* r = ShenandoahHeap::heap()->heap_region_containing(_region_base);
+              r->abandon_early_recycle<true>();
               _abandoned = true;
 
             }

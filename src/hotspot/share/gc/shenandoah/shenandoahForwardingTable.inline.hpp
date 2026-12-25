@@ -283,7 +283,6 @@ uint32_t ShenandoahEarlyRecycleInfo<use_forward_table>::reserve_forwarding(BitMa
     // KELVIN TODO: I WISH WE COULD DEPRECATE THIS GIVEN THAT WE WILL PRUNE AFTER CONSTRUCTION, BUT KEEP THIS
     // UNTIL I DEBUG INFINITE LOOPS DURING BUILD
     if (depth >= max_probes) {
-
 #define KELVIN_DEBUG_FWT_BUILD
 #ifdef KELVIN_DEBUG_FWT_BUILD
       log_info(gc)("reserve_forwarding abandons region because max_probes: %u, depth: %u, _num_actual: %u",

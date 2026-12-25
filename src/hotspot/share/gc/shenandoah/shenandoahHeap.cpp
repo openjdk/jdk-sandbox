@@ -1422,7 +1422,7 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
   ShenandoahCollectionSet* cset = collection_set();
 
   if (r->is_pinned() || r->was_promoted_in_place() || r->has_self_forwards()) {
-    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+    r->abandon_early_recycle<false>();
     assert(cset->get_map_state(r->index()) == CSetState::IN_CSET, "Leave cset state alone when we abandon");
     return false;
   }
@@ -1432,6 +1432,10 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
   size_t min_fill = min_fill_size();
   size_t region_size_words = ShenandoahHeapRegion::region_size_words();
   r->set_no_fwt_mark_words((uint32_t) num_forwardings);
+  // prepare_reuse_no_table() marks the region early recycled and resets top.  Hold the heap lock from that point
+  // until the region is removed from the free-set partitions, so that no thread holding the heap lock (e.g. in
+  // assert_bounds() or alloc_capacity()) sees an early-recycled region whose memory is still in the partition totals.
+  ShenandoahHeapLocker locker(lock());
   // Capture top here, before it is overwritten with bottom() inside prepare_reuse_no_table().
   HeapWord* original_top = r->top();
   bool can_reuse = r->prepare_reuse_no_table();
@@ -1452,16 +1456,13 @@ bool ShenandoahHeap::finish_no_table_region_evacuation(ShenandoahHeapRegion* r, 
     r->set_alt_top(original_top);
     // Do not advance top until we actually allocate from within this region.
     r->set_top(r->bottom());
-    {
-      ShenandoahHeapLocker locker(lock());
-      free_set()->remove_region_from_freeset_partitions(r);
-    }
+    free_set()->remove_region_from_freeset_partitions(r);
     r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Prepared_NO_FWT);
     cset->update_map_state(r->index(), CSetState::REUSABLE_MARKWORD);
     OrderAccess::fence();
     return true;
   } else {
-    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+    r->abandon_early_recycle<false>();
     return false;
   }
 }
@@ -1473,18 +1474,18 @@ bool ShenandoahHeap::finish_fwt_region_evacuation(ShenandoahHeapRegion* r) {
 
   // KELVIN TODO: WHY CAN'T WE RECYCLE OLD CSET REGIONS?  WE PROBABLY WILL HAVE TO CLEAR THE REMSET CARDS.
   if (r->is_old()) {
-    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+    r->abandon_early_recycle<true>();
     return false;
   }
 
   assert(ShenandoahHeap::heap()->marking_context()->top_at_mark_start(r) == r->top(), "TAMS must be set to top");
   if (!ShenandoahCSetReuse) {
-    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+    r->abandon_early_recycle<true>();
     return false;
   }
 
   if (r->is_pinned() || r->was_promoted_in_place() || r->has_self_forwards()) {
-    r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+    r->abandon_early_recycle<true>();
     return false;
   } else {
     assert(ShenandoahCSetAllocationForwardingTable, "Should not be here");
@@ -1492,7 +1493,7 @@ bool ShenandoahHeap::finish_fwt_region_evacuation(ShenandoahHeapRegion* r) {
     if (can_reuse) {
       return true;
     } else {
-      r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+      r->abandon_early_recycle<true>();
       return false;
     }
   }
@@ -3165,25 +3166,27 @@ ShenandoahConcurrentEvacuateRegionObjectClosure::~ShenandoahConcurrentEvacuateRe
     _claimed_for_survivors->set_top(_survivor_top);
     _claimed_for_survivors->set_next_conflict<true>(_survivor_next_conflict);
     if (_survivor_top > _claimed_for_survivors->bottom()) {
+      ShenandoahHeapLocker locker(_heap->lock());
       _claimed_for_survivors->set_affiliation(YOUNG_GENERATION);
     }
 #undef KELVIN_CLAIM
 #ifdef KELVIN_CLAIM
     log_info(gc)("~ShenConcEvacRegionObjectClosure() is unclaiming survivor region %zu", _claimed_for_survivors->index());
 #endif
-    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
+    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors, _claimed_for_survivors_index);
     _claimed_for_survivors = nullptr;
   }
   if (_mode_is_generational && (_claimed_for_old != nullptr)) {
     _claimed_for_old->set_top(_old_top);
     _claimed_for_old->set_next_conflict<true>(_old_next_conflict);
     if (_old_top > _claimed_for_old->bottom()) {
+      ShenandoahHeapLocker locker(_heap->lock());
       _claimed_for_old->set_affiliation(OLD_GENERATION);
     }
 #ifdef KELVIN_CLAIM
     log_info(gc)("~ShenConcEvacRegionObjectClosure() is unclaiming ols region %zu", _claimed_for_old->index());
 #endif
-    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_old);
+    free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_old, _claimed_for_old_index);
     _claimed_for_old = nullptr;
   }
 }
@@ -3199,17 +3202,18 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
         _claimed_for_survivors->set_top(_survivor_top);
         _claimed_for_survivors->set_next_conflict<true>(_survivor_next_conflict);
         if (_survivor_top > _claimed_for_survivors->bottom()) {
+          ShenandoahHeapLocker locker(_heap->lock());
           _claimed_for_survivors->set_affiliation(YOUNG_GENERATION);
         }
 #ifdef KELVIN_CLAIM
         log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) is unclaiming survivor region %zu because all_evac is true",
                      region->index(), _claimed_for_survivors->index());
 #endif
-        free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors);
+        free_set->gc_worker_unclaim_early_recycle_region(_claimed_for_survivors, _claimed_for_survivors_index);
         _claimed_for_survivors = nullptr;
       }
       if (_claimed_for_old == nullptr) {
-        _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
+        _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region(_claimed_for_old_index);
         if (_claimed_for_old != nullptr) {
 #ifdef KELVIN_CLAIM
           log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) claims old region %zu",
@@ -3224,7 +3228,7 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
       _all_evac_to_old = false;
       _source_region_age = region->age();
       if (_claimed_for_survivors == nullptr) {
-        _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
+        _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region(_claimed_for_survivors_index);
         if (_claimed_for_survivors != nullptr) {
 #ifdef KELVIN_CLAIM
           log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) claims survivor region %zu",
@@ -3236,7 +3240,7 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
         }
       }
       if (_claimed_for_old == nullptr) {
-        _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region();
+        _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region(_claimed_for_old_index);
         if (_claimed_for_old != nullptr) {
 #ifdef KELVIN_CLAIM
           log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) claims old region %zu",
@@ -3251,7 +3255,7 @@ void ShenandoahConcurrentEvacuateRegionObjectClosure::set_region(ShenandoahHeapR
     _abandon_old_early_recycle_evacs = (_claimed_for_old == nullptr);
   } else {
     if (_claimed_for_survivors == nullptr) {
-      _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region();
+      _claimed_for_survivors = free_set->gc_worker_claim_early_recycle_survivor_region(_claimed_for_survivors_index);
       if (_claimed_for_survivors != nullptr) {
 #ifdef KELVIN_CLAIM
         log_info(gc)("ShenConcEvacRegionObjectClosure::set_region(%zu) claims survivor region %zu",
@@ -3434,7 +3438,7 @@ void ShenandoahEvacuationTask::do_preprocessing(uint worker_id, size_t cset_regi
       } else {
         // We failed to build the forward table so we cannot recycle this region. Region that fails FWT constaint is also
         // a poor choise for No-table recycling.
-        r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Abandoned);
+        r->abandon_early_recycle<true>();
       }
       if (cset_index + 1 == num_bootstrap_carrier_regions) {
         // I just evacuated the last of bootstrap carrier regions

@@ -547,6 +547,9 @@ private:
   size_t _early_recycled_no_table_used;                    // bytes of used memory within active no-table regions
   size_t _early_recycled_no_table_retired_used;            // bytes of used memory within retired regions
 
+  size_t _early_recycled_no_table_benched_regions_count;   // no-table regions that have not yet been made active (on the bench)
+  size_t _early_recycled_no_table_benched_used;            // bytes of used memory within on-the-bench no-table regions
+
   // bytes used by young
   size_t _total_young_used;
   template<bool UsedByMutatorChanged, bool UsedByCollectorChanged>
@@ -575,28 +578,40 @@ public:
   // bytes used by global
   size_t _total_global_used;
 
-  size_t num_tlab_regions() {
+  size_t num_tlab_regions() const {
     return _early_recycled_tlab_regions_count;
   }
 
-  size_t num_shared_alloc_regions() {
+  size_t num_shared_alloc_regions() const {
     return _early_recycled_shared_alloc_regions_count;
   }
 
-  size_t num_retired_fwt_regions() {
+  size_t num_retired_fwt_regions() const {
     return _early_recycled_retired_regions_count;
   }
 
   // Returns the number of active no-table regions.
-  size_t num_no_table_regions() {
+  size_t num_no_table_regions() const {
     return _early_recycled_no_table_regions_count;
   }
 
-  size_t num_retired_no_table_regions() {
+  size_t num_retired_no_table_regions() const {
     return _early_recycled_no_table_retired_regions_count;
   }
 
-  inline size_t total_no_table_regions() {
+  size_t num_benched_no_table_regions() const {
+    return _early_recycled_no_table_benched_regions_count;
+  }
+
+  size_t early_recycled_no_table_benched_capacity() const {
+    return _early_recycled_no_table_benched_regions_count * ShenandoahHeapRegion::region_size_bytes();
+  }
+
+  size_t early_recycled_no_table_benched_used() const {
+    return _early_recycled_no_table_benched_used;
+  }
+
+  inline size_t total_no_table_regions() const {
     return _early_recycled_no_table_total_regions_count;
   }
 
@@ -1077,7 +1092,7 @@ public:
     return nullptr;
   }
 
-  ShenandoahHeapRegion* gc_worker_claim_early_recycle_survivor_region() {
+  ShenandoahHeapRegion* gc_worker_claim_early_recycle_survivor_region(size_t& early_recycle_index) {
     size_t start_index = _first_unclaimed_young_fwt.load_relaxed();
     size_t upper_bound = _upper_bound_on_unclaimed_young_fwt.load_relaxed();
     for (size_t i = start_index; i < upper_bound; i++) {
@@ -1105,6 +1120,7 @@ public:
                   adjust_upper_bound_on_unclaimed_old(i + 1);
                 }
               }
+              early_recycle_index = i;
               return r;
             }
           } // else, we failed to claim the region
@@ -1116,7 +1132,7 @@ public:
 
   // The returned region is either already affiliated with old, or it does not yet have allocations, so it can
   // be affiliated with old.
-  ShenandoahHeapRegion* gc_worker_claim_early_recycle_old_region() {
+  ShenandoahHeapRegion* gc_worker_claim_early_recycle_old_region(size_t& early_recycle_index) {
     size_t start_index = _first_unclaimed_old_fwt.load_relaxed();
     size_t upper_bound = _upper_bound_on_unclaimed_old_fwt.load_relaxed();
     for (size_t i = start_index; i < upper_bound; i++) {
@@ -1144,6 +1160,7 @@ public:
                   adjust_upper_bound_on_unclaimed_young(i + 1);
                 }
               }
+              early_recycle_index = i;
               return r;
             }
           } // else, we failed to claim the region
@@ -1155,49 +1172,44 @@ public:
 
   inline static uint32_t live_words_in_gc_worker_candidate_region(ShenandoahHeapRegion* r, ShenandoahMarkingContext* ctx);
 
-  // Find the index of region r within the GC worker evacuation candidates.
-  size_t find_index_of_gc_worker_candidate_region(ShenandoahHeapRegion* r);
-
-  void gc_worker_unclaim_early_recycle_region(ShenandoahHeapRegion* r) {
+  void gc_worker_unclaim_early_recycle_region(ShenandoahHeapRegion* r, size_t early_recycle_index) {
     // The worker had a claim on this region, but no longer needs it, and it has at least PLAB::min_size() allocatable memory
     assert(r->top() + PLAB::min_size() <= r->alloc_end<true>(), "Precondition");
     assert(r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Claimed_FWT, "Precondition");
     // Since this thread has claim on the region, only this thread can change its status.
     r->set_early_recycle_status(ShenandoahEarlyRecycleStatus::Published_FWT);
-    // Find the index of this region.
-    size_t index = find_index_of_gc_worker_candidate_region(r);
     if (r->is_old()) {
       size_t first_index, upper_bound;
       do {
         first_index = _first_unclaimed_old_fwt.load_relaxed();
-        if (first_index <= index) {
+        if (first_index <= early_recycle_index) {
           break;
         }
         // We are expanding range of unclaimed.  Require successful compare_set.
-      } while (!_first_unclaimed_old_fwt.compare_set(first_index, index));
+      } while (!_first_unclaimed_old_fwt.compare_set(first_index, early_recycle_index));
       do {
         upper_bound = _upper_bound_on_unclaimed_old_fwt.load_relaxed();
-        if (upper_bound >= index + 1) {
+        if (upper_bound >= early_recycle_index + 1) {
           break;
         }
         // We are expanding range of unclaimed.  Require successful compare_set.
-      } while (!_upper_bound_on_unclaimed_old_fwt.compare_set(upper_bound, index + 1));
+      } while (!_upper_bound_on_unclaimed_old_fwt.compare_set(upper_bound, early_recycle_index + 1));
     } else {
       size_t first_index, upper_bound;;
       do {
         first_index = _first_unclaimed_young_fwt.load_relaxed();
-        if (first_index <= index) {
+        if (first_index <= early_recycle_index) {
           break;
         }
         // We are expanding range of unclaimed.  Require successful compare_set.
-      } while (!_first_unclaimed_young_fwt.compare_set(first_index, index));
+      } while (!_first_unclaimed_young_fwt.compare_set(first_index, early_recycle_index));
       do {
         upper_bound = _upper_bound_on_unclaimed_young_fwt.load_relaxed();
-        if (upper_bound >= index + 1) {
+        if (upper_bound >= early_recycle_index + 1) {
           break;
         }
         // We are expanding range of unclaimed.  Require successful compare_set.
-      } while (!_upper_bound_on_unclaimed_young_fwt.compare_set(upper_bound, index + 1));
+      } while (!_upper_bound_on_unclaimed_young_fwt.compare_set(upper_bound, early_recycle_index + 1));
     }
   }
 
