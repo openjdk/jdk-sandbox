@@ -694,7 +694,7 @@ inline HeapWord* ShenandoahConcurrentEvacuateRegionObjectClosure::prepare_to_all
           {
             ShenandoahHeapLocker locker(_heap->lock());
             _claimed_for_old->set_affiliation(OLD_GENERATION);
-          }          
+          }
           free_set->gc_worker_retire_early_recycle_region(_claimed_for_old);
           _claimed_for_old = free_set->gc_worker_claim_early_recycle_old_region(_claimed_for_old_index);
 #ifdef KELVIN_CLAIM
