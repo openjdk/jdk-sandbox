@@ -2647,7 +2647,6 @@ void ShenandoahFreeSet::recycle_collection_set() {
 
   initialize_recycled_region_arrays(num_fwt_regions, num_no_fwt_regions);
   _early_recycled_no_table_benched_regions_count = num_no_fwt_regions;
-  _early_recycled_no_table_benched_used = num_no_fwt_regions * ShenandoahHeapRegion::region_size_bytes();
 
   // Properly insert the no-table regions into no-table set, retiring any that have insufficient allocation gaps.
   size_t num_no_table_retired = 0;
