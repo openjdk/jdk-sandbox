@@ -324,7 +324,9 @@ private:
                "Should not have references to collection set");
         break;
       case ShenandoahVerifier::_verify_cset_forwarded:
-        if (_heap->in_collection_set(obj)) {
+        if (obj_reg->was_early_recycled() && !_heap->marking_context()->is_marked_ignore_tams(cast_from_oop<HeapWord*>(obj))) {
+          // This is a newly allocated object in an early recycled region.  Do not require forwarding.
+        } else if (_heap->in_collection_set(obj)) {
           check(ShenandoahAsserts::_safe_all, obj, (obj != fwd),
                  "Object in collection set, should have forwardee");
         }
