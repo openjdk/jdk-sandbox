@@ -1211,7 +1211,7 @@ void ShenandoahVerifier::verify_no_fwt_sentinel_refs() {
         oop forwardee = ShenandoahEarlyRecycleInfo<true>::use_compact()
             ? region->forwardee_compact(obj)
             : region->forwardee_wide(obj);
-        if (ctx->is_marked(obj)) {
+        if (ctx->is_marked_ignore_tams(cast_from_oop<HeapWord*>(obj))) {
           if (forwardee == obj) {
             ShenandoahAsserts::print_failure(ShenandoahAsserts::_safe_all, obj, p, _host,
                                              "Before Update Refs",
