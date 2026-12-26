@@ -2741,21 +2741,22 @@ void ShenandoahFreeSet::recycle_collection_set() {
       recycled_regions++;
       i++;
     } else {
-      // When we retire this region, we may overwrite an existing benched candidate.  Preserve the overitten region.
+      // When we retire this region, we may overwrite an existing benched candidate.  Preserve the overwritten region.
       size_t overwrite_index = initial_active_no_table_regions + num_retired_no_table_regions;
       ShenandoahHeapRegion* overwritten_candidate;
       if (overwrite_index >= _early_recycled_no_table_total_regions_count) {
+        assert(_early_recycled_no_table_retired_regions == &_early_recycled_no_table_regions[initial_active_no_table_regions],
+               "Loop invariant");
         // There are no more candidates following the retired-no-table segment. We don't have enough regions to successfully
-        // activate the originally planned number.  Decreasing initial_active_no_table_regions will eventually cause loop to
-        // terminate.
+        // activate the originally planned number.  Decrease initial_active_no_table_regions so the loop can terminate.
         initial_active_no_table_regions--;
-        if (i + 1 < initial_active_no_table_regions) {
-          // There is a candidate region before the retired-no-table segment which will be overwritten when we insert r
-          // into retired-no-table region segment.
-          overwrite_index = --initial_active_no_table_regions;
+        // When we retire region r, we will overwrite the entry that is the new value of initial_active_no_table_regions.
+        overwrite_index = initial_active_no_table_regions;
+        if (i < overwrite_index) {
           overwritten_candidate = get_no_table_region(overwrite_index);
         } else {
           // When we insert region r into the retired-no-table segment, it will overwrite the same array slot that holds r.
+          // There is no need to "preserve the overwritten region" specially as the overwritten region is being retired.
           overwritten_candidate = nullptr;
         }
       } else {
