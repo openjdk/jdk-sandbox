@@ -470,7 +470,9 @@ class ShenandoahGenerationStatsClosure : public ShenandoahHeapRegionClosure {
   ShenandoahCalculateRegionStatsClosure _global;
 
   void heap_region_do(ShenandoahHeapRegion* r) override {
-    switch (r->affiliation()) {
+    ShenandoahAffiliation dispatch_affiliation =
+      (r->is_cset() && r->was_early_recycled())? r->original_affiliation(): r->affiliation();
+    switch (dispatch_affiliation) {
       case FREE:
         return;
       case YOUNG_GENERATION:

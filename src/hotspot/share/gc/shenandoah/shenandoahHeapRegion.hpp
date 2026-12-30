@@ -228,6 +228,9 @@ public:
   inline bool is_old() const;
   inline bool is_affiliated() const;
 
+  inline bool is_or_was_young() const;
+  inline bool is_or_was_old() const;
+
   // Macro-properties:
   bool is_alloc_allowed()          const { auto cur_state = state(); return is_empty_state(cur_state) || cur_state == _regular || cur_state == _pinned; }
   bool is_stw_move_allowed()       const { auto cur_state = state(); return cur_state == _regular || cur_state == _cset || (ShenandoahHumongousMoves && cur_state == _humongous_start); }
@@ -688,9 +691,11 @@ public:
   inline void set_update_watermark_at_safepoint(HeapWord* w);
 
   inline ShenandoahAffiliation affiliation() const;
+  inline ShenandoahAffiliation original_affiliation() const;
   inline const char* affiliation_name() const;
 
   void set_affiliation(ShenandoahAffiliation new_affiliation);
+  void capture_original_affiliation();
 
   // Region ageing and rejuvenation
   uint age() const { return _age; }

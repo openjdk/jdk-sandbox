@@ -961,6 +961,12 @@ size_t ShenandoahHeapRegion::pin_count() const {
   return _critical_pins.load_relaxed();
 }
 
+void ShenandoahHeapRegion::capture_original_affiliation() {
+  ShenandoahHeap* heap = ShenandoahHeap::heap();
+  assert(is_affiliated(), "Precondition");
+  heap->set_original_affiliation(this, this->affiliation());
+}
+
 void ShenandoahHeapRegion::set_affiliation(ShenandoahAffiliation new_affiliation) {
   ShenandoahHeap* heap = ShenandoahHeap::heap();
 

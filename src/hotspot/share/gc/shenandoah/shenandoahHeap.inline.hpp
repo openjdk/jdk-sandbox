@@ -414,6 +414,10 @@ inline bool ShenandoahHeap::is_in_old_during_young_collection(oop obj) const {
   return active_generation()->is_young() && is_in_old(obj);
 }
 
+inline ShenandoahAffiliation ShenandoahHeap::original_region_affiliation(const ShenandoahHeapRegion *r) const {
+  return original_region_affiliation(r->index());
+}
+
 inline ShenandoahAffiliation ShenandoahHeap::region_affiliation(const ShenandoahHeapRegion *r) const {
   return region_affiliation(r->index());
 }
@@ -439,6 +443,10 @@ inline void ShenandoahHeap::assert_lock_for_affiliation(ShenandoahAffiliation or
   }
 }
 
+inline void ShenandoahHeap::set_original_affiliation(ShenandoahHeapRegion* r, ShenandoahAffiliation new_affiliation) {
+  AtomicAccess::store(_orig_affiliations + r->index(), (uint8_t) new_affiliation);
+}
+
 inline void ShenandoahHeap::set_affiliation(ShenandoahHeapRegion* r, ShenandoahAffiliation new_affiliation) {
 #ifdef ASSERT
   assert_lock_for_affiliation(region_affiliation(r), new_affiliation);
@@ -448,6 +456,10 @@ inline void ShenandoahHeap::set_affiliation(ShenandoahHeapRegion* r, ShenandoahA
 
 inline ShenandoahAffiliation ShenandoahHeap::region_affiliation(size_t index) const {
   return (ShenandoahAffiliation) AtomicAccess::load(_affiliations + index);
+}
+
+inline ShenandoahAffiliation ShenandoahHeap::original_region_affiliation(size_t index) const {
+  return (ShenandoahAffiliation) AtomicAccess::load(_orig_affiliations + index);
 }
 
 inline bool ShenandoahHeap::is_region_young(size_t index) const {

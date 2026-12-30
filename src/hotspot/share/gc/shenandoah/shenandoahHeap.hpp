@@ -300,6 +300,8 @@ private:
   ShenandoahHeapRegion** _regions;
   uint8_t* _affiliations;       // Holds array of enum ShenandoahAffiliation, including FREE status in non-generational mode
   uint8_t* _biased_affiliations;
+  uint8_t* _orig_affiliations;       // Holds array of enum ShenandoahAffiliation, including FREE status in non-generational mode
+  uint8_t* _biased_orig_affiliations;
 
 public:
 
@@ -671,7 +673,11 @@ public:
   inline ShenandoahAffiliation region_affiliation(const ShenandoahHeapRegion* r) const;
   inline void set_affiliation(ShenandoahHeapRegion* r, ShenandoahAffiliation new_affiliation);
 
+  inline ShenandoahAffiliation original_region_affiliation(const ShenandoahHeapRegion* r) const;
+  inline void set_original_affiliation(ShenandoahHeapRegion* r, ShenandoahAffiliation new_affiliation);
+
   inline ShenandoahAffiliation region_affiliation(size_t index) const;
+  inline ShenandoahAffiliation original_region_affiliation(size_t index) const;
 
   inline bool is_region_young(size_t index) const;
   inline bool is_region_old(size_t index) const;

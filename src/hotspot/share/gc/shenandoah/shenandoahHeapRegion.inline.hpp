@@ -176,6 +176,10 @@ inline ShenandoahAffiliation ShenandoahHeapRegion::affiliation() const {
   return ShenandoahHeap::heap()->region_affiliation(this);
 }
 
+inline ShenandoahAffiliation ShenandoahHeapRegion::original_affiliation() const {
+  return ShenandoahHeap::heap()->original_region_affiliation(this);
+}
+
 inline const char* ShenandoahHeapRegion::affiliation_name() const {
   return shenandoah_affiliation_name(affiliation());
 }
@@ -184,8 +188,24 @@ inline bool ShenandoahHeapRegion::is_young() const {
   return affiliation() == YOUNG_GENERATION;
 }
 
+inline bool ShenandoahHeapRegion::is_or_was_young() const {
+  if (was_early_recycled()) {
+    return (original_affiliation() == YOUNG_GENERATION);
+  } else {
+    return affiliation() == YOUNG_GENERATION;
+  }
+}
+
 inline bool ShenandoahHeapRegion::is_old() const {
   return affiliation() == OLD_GENERATION;
+}
+
+inline bool ShenandoahHeapRegion::is_or_was_old() const {
+  if (was_early_recycled()) {
+    return (original_affiliation() == OLD_GENERATION);
+  } else {
+    return affiliation() == OLD_GENERATION;
+  }
 }
 
 inline bool ShenandoahHeapRegion::is_affiliated() const {

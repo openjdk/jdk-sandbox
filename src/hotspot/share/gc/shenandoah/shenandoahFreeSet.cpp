@@ -1182,16 +1182,23 @@ void ShenandoahRegionPartitions::assert_bounds() {
           // Note that early recycled regions are in the cset.
           assert(r->is_cset() || (alloc_capacity < PLAB::min_size() * HeapWordSize),
                  "Expect retired remnant size to be smaller than min plab size");
+
+          // The only difference between was_early_recycled() and not so, is that we use original_affiliation() rather
+          // than affiliation.  Maybe we should refactor this code to simplify.
+
           if (r->was_early_recycled()) {
-            // For early recycled regions, we tally up the usage separately from the partition totals.
-            if (r->get_early_recycle_status() == ShenandoahEarlyRecycleStatus::Retired_FWT) {
-              // Treat retired regions as entirely used, for consistency with retire_from_partition()
-              alloc_capacity = 0;
+            alloc_capacity = 0;
+            if (r->original_affiliation() == ShenandoahAffiliation::YOUNG_GENERATION) {
+              young_retired_regions++;
+              young_retired_used += _region_size_bytes;
+              young_retired_capacity += _region_size_bytes;
+            } else {
+              assert(r->original_affiliation() == ShenandoahAffiliation::OLD_GENERATION,
+                     "early-recycled regions should be young or old");
+              regions[int(ShenandoahFreeSetPartitionId::OldCollector)]++;
+              used[int(ShenandoahFreeSetPartitionId::OldCollector)] += _region_size_bytes;
+              capacities[int(ShenandoahFreeSetPartitionId::OldCollector)] += _region_size_bytes;
             }
-            early_recycled_tally_capacity += _region_size_bytes;
-            early_recycled_tally_used += _region_size_bytes - alloc_capacity;
-            // Early recycled regions have been removed from the free-set partitions.  They may be FREE, YOUNG, or OLD.
-            // Their memory is accounted only in the early-recycle tallies.
             break;
           }
           // This NotFree region was not early recycled, so it is retired by the partition allocator, or it was Abandoned
@@ -1249,6 +1256,7 @@ void ShenandoahRegionPartitions::assert_bounds() {
     }
   }
 
+#ifdef KELVIN_DEPRECATE
   if (allocating_early) {
     assert(early_recycled_tally_capacity == early_recycled_region_capacity,
            "Tally (%zu) should match early-recycled stats (%zu)", early_recycled_tally_capacity, early_recycled_region_capacity);
@@ -1264,6 +1272,7 @@ void ShenandoahRegionPartitions::assert_bounds() {
            _free_set->early_recycled_no_table_benched_used(),
            _free_set->early_recycled_no_table_used(), _free_set->early_recycled_no_table_retired_used());
   }
+#endif
 
   // Performance invariants. Failing these would not break the free partition, but performance would suffer.
   assert (leftmost(ShenandoahFreeSetPartitionId::Mutator) <= _max,
@@ -2591,7 +2600,6 @@ void ShenandoahFreeSet::recycle_collection_set() {
 
   // In first pass, move all Retiree_FWT and Abandoned and Prepared_NO_FWT to the no_table_region_slots.
 
-
   // In this loop, we do the following
   // 1. Remove Abandoned regions from the early-recycled regions array. They do not participate in early-recycle accounting.
   // 2. Only FWT regions are Retired regions. Keep them at the front of queue.
@@ -2840,15 +2848,8 @@ void ShenandoahFreeSet::recycle_collection_set() {
 
 void ShenandoahFreeSet::remove_region_from_freeset_partitions(ShenandoahHeapRegion* r) {
   shenandoah_assert_heaplocked();
-  size_t region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
-  if (r->is_old()) {
-    _partitions.decrease_used(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
-    _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
-    // Treat this as FREE until we allocate, at which time it becomes OLD_GENERATION or YOUNG_GENERATION
-  } else {
-    _partitions.decrease_used(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-    _partitions.decrease_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-  }
+  assert(r->was_early_recycled(), "Precondition");
+  r->capture_original_affiliation();
   // Treat region as FREE until we allocate, at which it becomes OLD_GENERATION or YOUNG_GENERATION
   r->set_affiliation(ShenandoahAffiliation::FREE);
   assert(membership(r->index()) == ShenandoahFreeSetPartitionId::NotFree, "cset regions should be in the NotFree partition");
@@ -2865,7 +2866,7 @@ bool ShenandoahFreeSet::recycle_during_evacuation(ShenandoahHeapRegion *r) {
     r->recycle_early<has_fwd_table>(reuse_body);
     if (!reuse_body) {
       log_info(gc)(" %s region %zu has only %zu available, so not going to make this free: capacity: %zu, tail_bytes: %zu",
-                   r->is_young()? "young": "old", r->index(), available, r->capacity(), r->reserved_bytes<true>());
+                   r->is_or_was_young()? "young": "old", r->index(), available, r->capacity(), r->reserved_bytes<true>());
       return false;
     }
     remove_region_from_freeset_partitions(r);
@@ -2894,30 +2895,34 @@ void ShenandoahFreeSet::finish_recycle_of_one_cset_region(ShenandoahHeapRegion* 
     //
     // Before integration of PR31797, if this were to happen, the degen cycle would escalate to FULL GC, and there would
     // be no early recycling of regions.
+    size_t region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
     if (ShenandoahCSetAllocation) {
       size_t early_recycle_allocated = (r->top() - r->bottom()) * HeapWordSize;
-      size_t region_size_bytes = ShenandoahHeapRegion::region_size_bytes();
       p = ShenandoahFreeSetPartitionId::Mutator;
       if (early_recycle_allocated > 0) {
         assert(r->is_regular() || r->is_regular_pinned(), "Should be made regular before we get here");
         early_recycled_allocation_regions++;
         bool no_usable_space = (r->free() < PLAB::min_size() * HeapWordSize);
         size_t used_by = no_usable_space ? region_size_bytes : early_recycle_allocated;
-        if (r->is_young()) {
-          _partitions.raw_assign_membership(r->index(), ShenandoahFreeSetPartitionId::Mutator);
-          _partitions.increase_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-          _partitions.increase_used(ShenandoahFreeSetPartitionId::Mutator, used_by);
-        } else {
-          _partitions.raw_assign_membership(r->index(), ShenandoahFreeSetPartitionId::OldCollector);
-          _partitions.increase_capacity(ShenandoahFreeSetPartitionId::OldCollector, region_size_bytes);
-          _partitions.increase_used(ShenandoahFreeSetPartitionId::OldCollector, used_by);
+        assert(r->is_affiliated(), "Precondition");
+        ShenandoahFreeSetPartitionId final_partition =
+          r->is_young()? ShenandoahFreeSetPartitionId::Mutator: ShenandoahFreeSetPartitionId::OldCollector;
+        ShenandoahFreeSetPartitionId original_partition = r->original_affiliation() == YOUNG_GENERATION?
+          ShenandoahFreeSetPartitionId::Mutator: ShenandoahFreeSetPartitionId::OldCollector;
+        _partitions.raw_assign_membership(r->index(), final_partition);
+        if (final_partition != original_partition) {
+          _partitions.transfer_used_capacity_from_to(original_partition, final_partition, 1);
+        }
+        if (used_by < region_size_bytes) {
+          _partitions.decrease_used(final_partition, region_size_bytes - used_by);
         }
       } else {
         assert(r->affiliation() == ShenandoahAffiliation::FREE, "Early recycled region should be FREE at start of update refs");
         assert(r->is_trash(), "Should be made trash before we get here");
+        assert(r->original_affiliation() == YOUNG_GENERATION, "Assume old regions are not early recycled");
+        // If we decide to early recycle old regions, we need to check original affiliation and assign to OldCollector
+        // partition if original_affiliation is old.
         _partitions.raw_assign_membership(r->index(), ShenandoahFreeSetPartitionId::Mutator);
-        _partitions.increase_capacity(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
-        _partitions.increase_used(ShenandoahFreeSetPartitionId::Mutator, region_size_bytes);
       }
       released_regions++;
       released_bytes += tail;

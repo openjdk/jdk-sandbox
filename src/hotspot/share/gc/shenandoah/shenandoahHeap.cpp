@@ -425,6 +425,8 @@ jint ShenandoahHeap::initialize() {
   _regions = NEW_C_HEAP_ARRAY(ShenandoahHeapRegion*, _num_regions, mtGC);
   _affiliations = NEW_C_HEAP_ARRAY(uint8_t, _num_regions, mtGC);
   _biased_affiliations = _affiliations - (p2u(base()) >> ShenandoahHeapRegion::region_size_bytes_shift());
+  _orig_affiliations = NEW_C_HEAP_ARRAY(uint8_t, _num_regions, mtGC);
+  _biased_orig_affiliations = _orig_affiliations - (p2u(base()) >> ShenandoahHeapRegion::region_size_bytes_shift());
 
   {
     ShenandoahHeapLocker locker(lock());
@@ -441,6 +443,7 @@ jint ShenandoahHeap::initialize() {
       assert(!collection_set()->is_in(i), "New region should not be in collection set");
 
       _affiliations[i] = ShenandoahAffiliation::FREE;
+      _orig_affiliations[i] = ShenandoahAffiliation::FREE;
     }
 
     if (mode()->is_generational()) {
@@ -599,6 +602,8 @@ ShenandoahHeap::ShenandoahHeap(ShenandoahCollectorPolicy* policy) :
   _regions(nullptr),
   _affiliations(nullptr),
   _biased_affiliations(nullptr),
+  _orig_affiliations(nullptr),
+  _biased_orig_affiliations(nullptr),
   _gc_state_changed(false),
   _gc_no_progress_count(0),
   _cancel_requested_time(0),
